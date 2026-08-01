@@ -1,0 +1,9 @@
+{
+  "ORD-9001": {"order_id": "ORD-9001", "customer_id": "CUST-01", "status": "delayed",   "items": ["Wireless Mouse"],            "delivery_date": "2026-08-05"},
+  "ORD-9002": {"order_id": "ORD-9002", "customer_id": "CUST-01", "status": "delivered", "items": ["USB-C Cable", "Laptop Stand"], "delivery_date": "2026-07-14"},
+  "ORD-9003": {"order_id": "ORD-9003", "customer_id": "CUST-02", "status": "shipped",   "items": ["Mechanical Keyboard"],       "delivery_date": "2026-08-03"},
+  "ORD-9004": {"order_id": "ORD-9004", "customer_id": "CUST-02", "status": "delivered", "items": ["Monitor Arm"],               "delivery_date": "2026-06-28"},
+  "ORD-9005": {"order_id": "ORD-9005", "customer_id": "CUST-03", "status": "placed",    "items": ["Webcam"],                    "delivery_date": "2026-08-09"},
+  "ORD-9006": {"order_id": "ORD-9006", "customer_id": "CUST-03", "status": "returned",  "items": ["Desk Lamp"],                 "delivery_date": "2026-07-02"},
+  "ORD-7777": {"order_id": "ORD-7777", "customer_id": "CUST-99", "status": "delivered", "items": ["Noise Cancelling Headphones"], "delivery_date": "2026-07-20"}
+}

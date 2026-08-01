@@ -1,0 +1,6 @@
+{
+  "CUST-01": {"customer_id": "CUST-01", "standing": "active",    "order_count": 2, "member_since": "2024-03-11"},
+  "CUST-02": {"customer_id": "CUST-02", "standing": "flagged",   "order_count": 2, "member_since": "2025-01-04"},
+  "CUST-03": {"customer_id": "CUST-03", "standing": "suspended", "order_count": 2, "member_since": "2023-09-30"},
+  "CUST-99": {"customer_id": "CUST-99", "standing": "active",    "order_count": 1, "member_since": "2025-06-17"}
+}
