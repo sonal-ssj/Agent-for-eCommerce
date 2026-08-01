@@ -1,3 +1,5 @@
+import uuid
+
 import chromadb
 from chromadb.utils import embedding_functions
 
@@ -18,8 +20,14 @@ class VectorRetriever:
     def __init__(self, corpus_dir: str) -> None:
         docs = load_corpus(corpus_dir)
         client = chromadb.EphemeralClient()
+        # EphemeralClient() shares backend state across instances within a
+        # process, so a fixed collection name collides the moment a second
+        # VectorRetriever is constructed (e.g. HybridRetriever in Task 5).
+        # A unique name per instance keeps each retriever's embeddings
+        # isolated without risking a get_or_create_collection silently
+        # reusing another instance's (possibly different) corpus.
         self._collection = client.create_collection(
-            name="policy",
+            name=f"policy-{uuid.uuid4().hex}",
             metadata={"hnsw:space": "cosine"},
             embedding_function=embedding_functions.SentenceTransformerEmbeddingFunction(
                 model_name=MODEL
