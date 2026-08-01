@@ -1,0 +1,6 @@
+[
+  {"ticket_id": "TKT-101", "customer_id": "CUST-01", "opened": "2026-03-14", "summary": "Delivery arrived four days late", "resolution": "Shipping credit applied"},
+  {"ticket_id": "TKT-102", "customer_id": "CUST-01", "opened": "2026-05-02", "summary": "Requested refund for damaged mouse", "resolution": "Refund issued"},
+  {"ticket_id": "TKT-103", "customer_id": "CUST-02", "opened": "2026-04-19", "summary": "Mechanical keyboard arrived with missing keycaps", "resolution": "Replacement sent"},
+  {"ticket_id": "TKT-104", "customer_id": "CUST-03", "opened": "2026-06-08", "summary": "Account suspended, asking how to appeal", "resolution": "Appeal form sent"}
+]
