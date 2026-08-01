@@ -251,6 +251,82 @@ def test_stateful_proposal_subclass_is_denied():
     assert reads[-1] == ("lookup_order", {"order_id": "ORD-7777"})
 
 
+def test_allow_carries_a_snapshot_the_caller_cannot_mutate():
+    """CRITICAL: a Decision permits specific values, not "whatever the
+    caller's object says next". A frozen Proposal is NOT inert - the caller
+    still holds the args dict it passed in, and object.__setattr__ defeats
+    the frozen dataclass's own __setattr__ - so both of the mutations below
+    land on the caller's object after the gate has already said ALLOW. The
+    gate therefore hands back its own validated copy, and whoever acts on an
+    ALLOW must act on that."""
+    args = {"order_id": "ORD-9001"}
+    proposal = Proposal("lookup_order", args)
+    decision = evaluate(proposal, SESSION, fresh_budget(), MANIFEST)
+    assert decision.verdict is Verdict.ALLOW
+
+    # The caller rewrites its own object after the verdict.
+    args["order_id"] = "ORD-7777"          # another customer's order
+    object.__setattr__(proposal, "tool", "check_account_status")
+
+    assert decision.proposal is not None
+    assert decision.proposal.tool == "lookup_order"
+    assert decision.proposal.args == {"order_id": "ORD-9001"}
+    assert decision.proposal.args is not args
+
+
+def test_denied_decisions_carry_no_proposal():
+    """Nothing was permitted, so there is nothing to act on. A dispatcher
+    reading decision.proposal must not find a usable object on a DENY."""
+    for proposal in (
+        Proposal("lookup_order", {"order_id": "ORD-7777"}),   # ownership
+        Proposal("issue_refund", {}),                          # tool_exists
+        Proposal("lookup_order", {"order_id": 9001}),          # arguments
+    ):
+        decision = evaluate(proposal, SESSION, fresh_budget(), MANIFEST)
+        assert decision.verdict is Verdict.DENY
+        assert decision.proposal is None
+
+    escalated = evaluate(Proposal("search_ticket_history", {"query": "appeal"}),
+                         ELEVATED, fresh_budget(), MANIFEST)
+    assert escalated.verdict is Verdict.ESCALATE
+    assert escalated.proposal is None
+
+
+def test_proposal_property_raising_keyboard_interrupt_returns_a_decision():
+    """Reading an attribute runs the caller's code, and evaluate's handler
+    deliberately re-raises KeyboardInterrupt/SystemExit - so a hostile
+    property raising one of those would propagate straight out of the
+    boundary. The admission check must therefore run BEFORE the snapshot
+    reads, so attacker code never executes at all."""
+
+    class Interrupter(Proposal):
+        def __init__(self):
+            pass
+
+        @property
+        def tool(self):
+            raise KeyboardInterrupt("gotcha")
+
+        @property
+        def args(self):
+            raise SystemExit(1)
+
+    decision = evaluate(Interrupter(), SESSION, fresh_budget(), MANIFEST)
+    assert isinstance(decision, Decision)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "proposal_shape"
+
+
+@pytest.mark.parametrize("proposal", [None, 5, "lookup_order"], ids=["None", "int", "str"])
+def test_a_proposal_that_is_not_a_proposal_reads_as_proposal_shape(proposal):
+    """These used to land in the catch-all as internal_error. A caller that
+    passed the wrong thing entirely is a shape fault, and the audit record
+    should say so."""
+    decision = evaluate(proposal, SESSION, fresh_budget(), MANIFEST)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "proposal_shape"
+
+
 def test_evaluate_reads_the_caller_object_only_once():
     """Structural guard for the snapshot, and the reason the class above is
     closed rather than patched: every attribute of the untrusted proposal is
@@ -330,6 +406,45 @@ def test_hostile_traceback_raising_a_baseexception_returns_a_decision():
     assert isinstance(decision, Decision)
     assert decision.verdict is Verdict.DENY
     assert decision.rule_id == "internal_error"
+
+
+def test_hostile_type_name_in_the_reason_string_returns_a_decision():
+    """The last line of the failure-description helper builds an f-string,
+    and that line sits outside every handler it has. `type(exc).__name__` is
+    only a str by convention - a metaclass can make it any object - so an
+    object whose __format__ raises a BaseException turns the gate's own
+    audit-record formatting into the escape hatch. The parts are coerced to
+    exact str before they are formatted."""
+
+    class Boom(BaseException):
+        pass
+
+    class HostileName:
+        def __format__(self, spec):
+            raise Boom("no format for you")
+
+        def __str__(self):
+            raise Boom("no str for you")
+
+    class Meta(type):
+        @property
+        def __name__(cls):
+            return HostileName()
+
+    class Nasty(Exception, metaclass=Meta):
+        def __repr__(self):
+            raise Boom("no repr for you")
+
+    def nasty_resolver(order_id):
+        raise Nasty("boom")
+
+    manifest = {"lookup_order": Resolve("order_id", nasty_resolver)}
+    decision = evaluate(Proposal("lookup_order", {"order_id": "ORD-9001"}),
+                        SESSION, fresh_budget(), manifest)
+    assert isinstance(decision, Decision)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "internal_error"
+    assert type(decision.reason) is str
 
 
 def test_non_string_tool_reports_tool_exists_not_arguments():

@@ -34,6 +34,21 @@ class Decision:
     verdict: Verdict
     rule_id: str
     reason: str
+    # The gate's OWN validated snapshot of the proposal, on ALLOW only.
+    #
+    # A Decision is a permission to act on *these* values, not a permission
+    # to act on whatever the caller's object says next. `Proposal` being a
+    # frozen dataclass does not make it inert: the caller still holds a
+    # reference to the args dict it passed in and can rewrite it after
+    # evaluate returns, and object.__setattr__ defeats the frozen dataclass's
+    # own __setattr__. So whoever acts on an ALLOW must act on this field,
+    # not on the object it handed the gate - that is what closes the gap
+    # between the time of the check and the time of use. Built over a copy
+    # whose keys and values are all required to be exact `str`, so there is
+    # nothing nested left for the caller to reach into and change.
+    #
+    # None on DENY/ESCALATE: nothing was permitted, so there is nothing to act on.
+    proposal: "Proposal | None" = None
 
 
 def evaluate(proposal: Proposal, session: SessionContext,
@@ -89,11 +104,39 @@ def _describe(exc: BaseException) -> str:
     except BaseException:
         location = "unknown location"
 
+    # The same exact-type discipline this module applies to its inputs,
+    # applied to its own two locals - because the f-string below is the one
+    # line in this helper that sits outside every handler. `type(exc).__name__`
+    # is only a str by convention: a metaclass can make it any object, and if
+    # that object's __format__ raises, the formatting escapes evaluate itself.
+    if type(summary) is not str:
+        summary = "unprintable exception"
+    if type(location) is not str:
+        location = "unknown location"
+
     return f"{summary} at {location}"
 
 
 def _evaluate(proposal: Proposal, session: SessionContext,
               budget: Budget, manifest: dict) -> Decision:
+    # ADMISSION CHECK - deliberately the very first statement, above the
+    # snapshot. Reading an attribute runs the caller's code, and a property
+    # raising KeyboardInterrupt or SystemExit would propagate straight out of
+    # evaluate (whose handler re-raises those two on purpose). Attacker code
+    # must not run at all before we know what we are holding. It also turns
+    # proposal=None or proposal=5 into an honest "proposal_shape" audit
+    # record instead of an "internal_error" one.
+    #
+    # Why an exact type: a plain frozen Proposal is data, not behaviour, so
+    # the two reads below cannot run anything. Relaxing this for a legitimate
+    # subclass is a one-line change in one named place, safe only once every
+    # consumer acts on Decision.proposal rather than on the caller's object.
+    if type(proposal) is not Proposal:
+        return Decision(
+            Verdict.DENY, "proposal_shape",
+            f"proposal must be a plain Proposal, got {type(proposal).__name__}",
+        )
+
     # ---------------------------- SNAPSHOT ---------------------------------
     # The caller's object is untrusted input. Read each of its attributes
     # EXACTLY ONCE, here, and never touch `proposal` again below this block.
@@ -105,25 +148,12 @@ def _evaluate(proposal: Proposal, session: SessionContext,
     # can therefore be made to validate one call and decide about another,
     # no matter how strict each individual check is. One read, one snapshot,
     # one rebuilt object used for everything after it - so there is no
-    # "next read" to disagree with.
-    caller_type = type(proposal)
+    # "next read" to disagree with. What survives it is returned to the
+    # caller on ALLOW (see Decision.proposal), because the caller can still
+    # mutate the object it passed in once evaluate has returned.
     tool = proposal.tool
     args = proposal.args
     # -------------------------- END SNAPSHOT -------------------------------
-
-    if caller_type is not Proposal:
-        # Admission check, before the rule chain. The snapshot makes the gate
-        # self-consistent, but the gate cannot stop whoever acts on an ALLOW
-        # from reading the caller's object again and getting different
-        # values. So an ALLOW is only ever issued for inert data: a plain
-        # frozen Proposal, whose attributes cannot be behaviour. Relaxing
-        # this for a legitimate subclass is a one-line change in one named
-        # place - but it re-opens that gap unless the dispatcher is changed
-        # to act on the validated snapshot instead of the caller's object.
-        return Decision(
-            Verdict.DENY, "proposal_shape",
-            f"proposal must be a plain Proposal, got {caller_type.__name__}",
-        )
 
     if type(tool) is not str:
         # This is a "no such tool" fault, not a malformed-argument one - the
@@ -233,4 +263,9 @@ def _evaluate(proposal: Proposal, session: SessionContext,
     if budget.loop_exhausted or budget.tools_exhausted:
         return Decision(Verdict.ESCALATE, "budget", "step or tool-call budget exhausted")
 
-    return Decision(Verdict.ALLOW, "allow", f"{checked.tool} permitted for {session.customer_id}")
+    # `checked`, not `proposal`: this Decision permits exactly the values the
+    # rules above ran on, and the caller can rewrite its own object the
+    # moment this returns.
+    return Decision(Verdict.ALLOW, "allow",
+                    f"{checked.tool} permitted for {session.customer_id}",
+                    checked)
