@@ -29,9 +29,18 @@ class HybridRetriever:
         if lexical.abstained and semantic.abstained:
             return RetrievalResult(chunks=[], abstained=True, needs_llm_check=False)
 
+        # An abstaining backend's chunks are noise, not signal, and neither
+        # backend empties its chunk list when it abstains (abstained is a
+        # flag, not an emptied result). If we fused them in anyway, an
+        # off-topic rank-1 doc from the abstaining backend would tie the
+        # confident backend's rank-1 doc on RRF score and, via stable sort,
+        # could land ahead of it. So only backends that didn't abstain get a
+        # vote in fusion.
+        contributing = [result for result in (lexical, semantic) if not result.abstained]
+
         ranks: dict[str, float] = {}
         texts: dict[str, str] = {}
-        for result in (lexical, semantic):
+        for result in contributing:
             for rank, chunk in enumerate(result.chunks, start=1):
                 ranks[chunk.doc_id] = ranks.get(chunk.doc_id, 0.0) + 1.0 / (RRF_K + rank)
                 texts[chunk.doc_id] = chunk.text
@@ -46,6 +55,7 @@ class HybridRetriever:
         return RetrievalResult(
             chunks=fused,
             abstained=False,
-            # The fused score cannot answer this, so defer to the backends.
-            needs_llm_check=lexical.needs_llm_check or semantic.needs_llm_check,
+            # The fused score cannot answer this, so defer to the backends
+            # that actually contributed to this result.
+            needs_llm_check=any(result.needs_llm_check for result in contributing),
         )
