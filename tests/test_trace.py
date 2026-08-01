@@ -94,16 +94,37 @@ def test_console_line_includes_ticket_id():
 
 def test_long_node_name_does_not_crowd_out_summary_fields():
     """Node is truncated, not just padded, so an unexpectedly long node name
-    can't push verdict/rule_id past the line's length cutoff."""
+    can't push verdict/rule_id past the line's length cutoff.
+
+    The node name here is 250 characters -- long enough on its own to blow
+    past the 199-char cutoff -- so a pad-only (no truncation) implementation
+    would push verdict/rule_id off the end of the line entirely. This is
+    verified: reverting `node[:NODE_WIDTH]` back to plain `node` in
+    to_line() makes this test fail."""
     event = TraceEvent(
         ticket_id="TKT-1",
-        node="an_unexpectedly_long_node_name_for_this_field",
+        node="n" * 250,
         verdict="DENY",
         rule_id="ownership",
     )
     line = event.to_line()
+    assert len(line) < 200
     assert "DENY" in line
     assert "ownership" in line
+
+
+def test_emit_survives_a_write_failure_and_still_echoes(tmp_path, capsys):
+    """A write failure (permission error, full disk, or -- as reproduced
+    here -- a path that has become a directory) must not raise out of
+    emit(). The console echo must still happen so a human watching a live
+    run keeps seeing events even while the disk record is failing."""
+    tracer = Tracer(str(tmp_path))  # tmp_path is itself a directory
+    tracer.emit(TraceEvent(ticket_id="TKT-1", node="gate", verdict="ALLOW"))
+
+    captured = capsys.readouterr()
+    assert "gate" in captured.out
+    assert "ALLOW" in captured.out
+    assert str(tmp_path) in captured.err  # names the path in the warning
 
 
 def test_echo_false_produces_no_stdout(tmp_path, capsys):

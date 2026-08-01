@@ -35,7 +35,12 @@ class TraceEvent:
 class Tracer:
     """The audit path. Gate verdicts and tool calls are audit events, not
     debugging aids — they go to a durable record regardless of whether an LLM
-    observability platform is configured."""
+    observability platform is configured.
+
+    emit() never raises. On a serialisation or write failure it degrades:
+    a bad field falls back to a `trace_error` record; a failed write warns
+    to stderr and the event is lost from the durable record rather than
+    taking the run down with it."""
 
     def __init__(self, path: str, echo: bool = True) -> None:
         self._path = Path(path)
@@ -43,13 +48,17 @@ class Tracer:
         self._echo = echo
 
     def emit(self, event: TraceEvent) -> None:
-        # emit() must never raise: the audit trace can never be the thing
-        # that takes down the run it is auditing. `default=str` only covers
-        # values json.dumps can't natively encode; it does not cover a
-        # value whose own __str__ raises, or a circular reference. If
-        # serialisation fails for any reason, fall back to a degraded but
-        # valid record that still names the ticket/node and carries the
-        # failure itself, so the event is visible rather than silently lost.
+        # Guarantee: emit() never raises. On a write failure it warns to
+        # stderr and the event is lost from the durable record -- it does
+        # not take the run down with it. Every statement below is guarded
+        # for that reason.
+        #
+        # `default=str` only covers values json.dumps can't natively encode;
+        # it does not cover a value whose own __str__ raises, or a circular
+        # reference. If serialisation fails for any reason, fall back to a
+        # degraded but valid record that still names the ticket/node and
+        # carries the failure itself, so the event is visible rather than
+        # silently lost.
         try:
             line = event.to_json()
         except Exception as exc:
@@ -57,8 +66,19 @@ class Tracer:
                 {"ticket_id": event.ticket_id, "node": event.node, "trace_error": repr(exc)},
                 default=str,
             )
-        with self._path.open("a") as handle:
-            handle.write(line + "\n")
+
+        # The write itself can fail (permission error, full disk, a path
+        # that has become a directory). Warn loudly rather than propagate:
+        # losing the durable record costs debuggability, not correctness,
+        # and a human watching the console should keep seeing events even
+        # while the disk record is failing (see the echo block below, which
+        # runs regardless of write outcome).
+        try:
+            with self._path.open("a") as handle:
+                handle.write(line + "\n")
+        except Exception as exc:
+            print(f"Tracer: failed to write trace event to {self._path}: {exc!r}", file=sys.stderr)
+
         if self._echo:
             try:
                 print(event.to_line())
