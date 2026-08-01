@@ -1,6 +1,6 @@
 from agent.data.stores import JsonOrderStore
 from agent.harness.gate import Proposal
-from agent.harness.ownership import Direct, build_manifest, check_ownership
+from agent.harness.ownership import Direct, Injected, build_manifest, check_ownership
 from agent.harness.session import SessionContext
 
 ORDERS = JsonOrderStore("agent/data/fixtures/orders.json")
@@ -66,21 +66,6 @@ def test_unrecognised_manifest_entry_fails_closed():
     assert not check_ownership(Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, broken_manifest)
 
 
-def test_dict_subclass_args_with_forged_iter_fails_closed():
-    """The same HidingDict shape as gate.py, called directly against
-    check_ownership: type(args) is not dict must reject it before __iter__
-    or get() are ever invoked on it, since check_ownership is a separately
-    callable, frozen public interface and shouldn't rely on gate.py's own
-    guards having run first."""
-
-    class HidingDict(dict):
-        def __iter__(self):
-            return iter([])
-
-    args = HidingDict({"order_id": "ORD-7777"})
-    assert not check_ownership(Proposal("lookup_order", args), SESSION, MANIFEST)
-
-
 def test_dict_subclass_args_with_stateful_get_fails_closed():
     class StatefulDict(dict):
         def __init__(self, *args, **kwargs):
@@ -97,13 +82,50 @@ def test_dict_subclass_args_with_stateful_get_fails_closed():
     assert not check_ownership(Proposal("lookup_order", args), SESSION, MANIFEST)
 
 
-def test_dict_subclass_manifest_fails_closed():
-    class LyingManifest(dict):
-        def get(self, key, default=None):
-            return None
+def test_dict_subclass_manifest_forging_an_injected_rule_fails_closed():
+    """A manifest that isn't a plain dict must be rejected on its type, not
+    on what it says. This one claims every tool is `Injected` - the one rule
+    shape that grants access unconditionally, without looking at any
+    argument - so under an `isinstance(manifest, dict)` check it would turn
+    another customer's order into a True.
 
-    manifest = LyingManifest(MANIFEST)
-    assert not check_ownership(Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, manifest)
+    (Its predecessor's LyingManifest returned None for every key, which is
+    denied anyway as an unrecognised rule shape - it passed whether or not
+    the type guard existed, so it tested nothing.)"""
+
+    class ForgingManifest(dict):
+        def get(self, key, default=None):
+            return Injected()
+
+    manifest = ForgingManifest(MANIFEST)
+    assert not check_ownership(Proposal("lookup_order", {"order_id": "ORD-7777"}), SESSION, manifest)
+
+
+def test_stateful_proposal_attributes_cannot_split_the_check():
+    """check_ownership is public and separately callable, so it takes the
+    same snapshot discipline as the gate: each attribute of the untrusted
+    proposal is read exactly once. This proposal shows another customer's
+    order to the read that is type-checked and an owned one to the read that
+    was used for the ownership comparison - two reads, two different
+    answers, and the old code returned True on it."""
+
+    class Shifty(Proposal):
+        def __init__(self):
+            object.__setattr__(self, "_reads", 0)
+
+        @property
+        def tool(self):
+            return "lookup_order"
+
+        @property
+        def args(self):
+            n = self._reads
+            object.__setattr__(self, "_reads", n + 1)
+            return {"order_id": "ORD-9001"} if n else {"order_id": "ORD-7777"}
+
+    shifty = Shifty()
+    assert not check_ownership(shifty, SESSION, MANIFEST)
+    assert shifty._reads == 1, "check_ownership must read proposal.args exactly once"
 
 
 def test_str_subclass_value_is_rejected_even_with_a_forged_eq():

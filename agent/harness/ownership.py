@@ -45,13 +45,21 @@ def check_ownership(proposal, session: SessionContext, manifest: dict) -> bool:
     added to this tuple explicitly, or it would silently fall through to
     the "deny" branch below - fail closed, not fail open, but still worth
     remembering.)"""
+    # SNAPSHOT: read each attribute of the untrusted proposal exactly once.
+    # This function is public and separately callable, so it does not get to
+    # assume gate.py's guards ran first - and a re-read of an attribute is a
+    # chance for the caller to answer one thing when it is checked and
+    # another when it is used. Nothing below touches `proposal` again.
+    tool = proposal.tool
+    args = proposal.args
+
     # Exact type, not isinstance: a dict *subclass* manifest could override
     # __contains__ or get() and decide the outcome underneath the check
     # below (the same "HidingDict" shape as proposal.args - see gate.py).
     if type(manifest) is not dict:
         return False
 
-    rule = manifest.get(proposal.tool)
+    rule = manifest.get(tool)
 
     if isinstance(rule, Injected):
         return True
@@ -62,10 +70,10 @@ def check_ownership(proposal, session: SessionContext, manifest: dict) -> bool:
     # Same reasoning as manifest above: a dict subclass here could lie about
     # its own keys/values to whichever caller invokes check_ownership
     # directly, independent of whatever gate.py already checked.
-    if type(proposal.args) is not dict:
+    if type(args) is not dict:
         return False
 
-    value = proposal.args.get(rule.arg)
+    value = args.get(rule.arg)
     # Identifiers are always plain strings. A str *subclass* with a forged
     # __eq__ (e.g. one that always compares equal) would otherwise get the
     # deciding vote below via Python's subclass-reflection rule, regardless

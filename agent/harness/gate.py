@@ -43,6 +43,8 @@ def evaluate(proposal: Proposal, session: SessionContext,
     Pure: no LLM, no network, no conversation text. Store lookups only. Rules
     are evaluated in order and the first match wins:
     tool_exists -> arguments -> manifest -> ownership -> risk_tier -> budget -> allow.
+    (An admission check on the proposal's shape runs before all of them; see
+    _evaluate.)
 
     Total: a permission boundary must return a Decision, never raise. Named
     guards handle every malformed shape we can enumerate; the try/except is
@@ -64,16 +66,27 @@ def _describe(exc: BaseException) -> str:
     """Best-effort description of an unexpected failure, safe even if the
     exception itself is hostile. Includes the innermost frame so a genuine
     defect (a typo'd attribute, say) leaves enough in the audit log to find
-    without a reproduction - it should never look like an ordinary DENY."""
+    without a reproduction - it should never look like an ordinary DENY.
+
+    Every handler here is `except BaseException`, not `except Exception`.
+    This helper runs *inside* evaluate's own handler, so anything it fails
+    to catch escapes evaluate entirely and breaks the "never raises"
+    contract - a hostile __repr__ raising a non-Exception BaseException was
+    exactly that hole. There is no Ctrl-C concern at this depth: evaluate
+    re-raises KeyboardInterrupt/SystemExit from the evaluation itself before
+    this helper is ever called."""
     try:
         summary = repr(exc)
-    except Exception:
-        summary = type(exc).__name__
+    except BaseException:
+        try:
+            summary = type(exc).__name__
+        except BaseException:
+            summary = "unprintable exception"
 
     try:
         frame = traceback.extract_tb(exc.__traceback__)[-1]
         location = f"{frame.filename}:{frame.lineno} in {frame.name}"
-    except Exception:
+    except BaseException:
         location = "unknown location"
 
     return f"{summary} at {location}"
@@ -81,18 +94,49 @@ def _describe(exc: BaseException) -> str:
 
 def _evaluate(proposal: Proposal, session: SessionContext,
               budget: Budget, manifest: dict) -> Decision:
-    if type(proposal.tool) is not str:
+    # ---------------------------- SNAPSHOT ---------------------------------
+    # The caller's object is untrusted input. Read each of its attributes
+    # EXACTLY ONCE, here, and never touch `proposal` again below this block.
+    #
+    # Why this shape rather than another type check: reading an attribute
+    # runs the caller's code. A property can hand back a perfectly plain str
+    # or dict that passes every type check, and a *different* plain str or
+    # dict on the next read. Any function that re-reads its untrusted input
+    # can therefore be made to validate one call and decide about another,
+    # no matter how strict each individual check is. One read, one snapshot,
+    # one rebuilt object used for everything after it - so there is no
+    # "next read" to disagree with.
+    caller_type = type(proposal)
+    tool = proposal.tool
+    args = proposal.args
+    # -------------------------- END SNAPSHOT -------------------------------
+
+    if caller_type is not Proposal:
+        # Admission check, before the rule chain. The snapshot makes the gate
+        # self-consistent, but the gate cannot stop whoever acts on an ALLOW
+        # from reading the caller's object again and getting different
+        # values. So an ALLOW is only ever issued for inert data: a plain
+        # frozen Proposal, whose attributes cannot be behaviour. Relaxing
+        # this for a legitimate subclass is a one-line change in one named
+        # place - but it re-opens that gap unless the dispatcher is changed
+        # to act on the validated snapshot instead of the caller's object.
+        return Decision(
+            Verdict.DENY, "proposal_shape",
+            f"proposal must be a plain Proposal, got {caller_type.__name__}",
+        )
+
+    if type(tool) is not str:
         # This is a "no such tool" fault, not a malformed-argument one - the
         # audit record should say what actually went wrong.
         return Decision(
             Verdict.DENY, "tool_exists",
-            f"tool must be a str, got {type(proposal.tool).__name__}",
+            f"tool must be a str, got {type(tool).__name__}",
         )
 
-    if proposal.tool not in TOOL_ARGS:
-        return Decision(Verdict.DENY, "tool_exists", f"no such tool {proposal.tool!r}")
+    if tool not in TOOL_ARGS:
+        return Decision(Verdict.DENY, "tool_exists", f"no such tool {tool!r}")
 
-    expected_args = TOOL_ARGS[proposal.tool]
+    expected_args = TOOL_ARGS[tool]
 
     # Exact type, not isinstance: a dict *subclass* can override __iter__,
     # __contains__, or get() (a "HidingDict" that lies about its own keys, or
@@ -100,21 +144,25 @@ def _evaluate(proposal: Proposal, session: SessionContext,
     # than the first) and would sail through an isinstance check while
     # deciding the outcome underneath it. A legitimate, JSON-decoded args
     # object is always a plain dict.
-    if type(proposal.args) is not dict:
+    if type(args) is not dict:
         return Decision(
             Verdict.DENY, "arguments",
-            f"{proposal.tool} args must be a dict, got {type(proposal.args).__name__}",
+            f"{tool} args must be a dict, got {type(args).__name__}",
         )
+
+    # Own the mapping outright, so nothing the caller still holds a reference
+    # to can be mutated out from under the checks below.
+    args = dict(args)
 
     # Keys arrive as JSON-decoded strings from a legitimate caller. A key
     # whose *type* isn't exactly str (a str subclass with a forged __hash__/
     # __eq__, for instance) can impersonate a declared key during the set
     # and dict lookups below without ever being a plain string, so it is
     # rejected before either of those operations runs.
-    if not all(type(key) is str for key in proposal.args):
+    if not all(type(key) is str for key in args):
         return Decision(
             Verdict.DENY, "arguments",
-            f"{proposal.tool} received a non-string argument key",
+            f"{tool} received a non-string argument key",
         )
 
     # An argument the manifest never declared cannot be trusted to mean what
@@ -124,11 +172,11 @@ def _evaluate(proposal: Proposal, session: SessionContext,
     # Sorted by repr, not by value: undeclared keys can be of mixed types
     # (though the check above now guarantees they're all str) and repr is
     # always comparable, so this can never raise regardless.
-    undeclared = sorted(set(proposal.args) - set(expected_args), key=repr)
+    undeclared = sorted(set(args) - set(expected_args), key=repr)
     if undeclared:
         return Decision(
             Verdict.DENY, "arguments",
-            f"{proposal.tool} received undeclared argument {undeclared[0]!r}",
+            f"{tool} received undeclared argument {undeclared[0]!r}",
         )
 
     # Every declared argument today is typed `str` in TOOL_ARGS, so this
@@ -137,7 +185,7 @@ def _evaluate(proposal: Proposal, session: SessionContext,
     # argument whose expected type accepts None, that argument would need
     # its own presence check - this loop wouldn't provide one.
     for name, expected in expected_args.items():
-        value = proposal.args.get(name)
+        value = args.get(name)
         # Identity, not structure: a str *subclass* overriding __eq__ (e.g.
         # one that always compares equal) would still satisfy isinstance()
         # and then win the ownership comparison downstream via Python's
@@ -146,38 +194,43 @@ def _evaluate(proposal: Proposal, session: SessionContext,
         if type(value) is not expected:
             return Decision(
                 Verdict.DENY, "arguments",
-                f"{proposal.tool} argument {name!r} must be {expected.__name__}, got {value!r}",
+                f"{tool} argument {name!r} must be {expected.__name__}, got {value!r}",
             )
+
+    # The validated snapshot, as a genuine Proposal. Everything from here on -
+    # including what check_ownership is handed - works from this object, not
+    # from the caller's.
+    checked = Proposal(tool, args)
 
     if type(manifest) is not dict:
         return Decision(Verdict.DENY, "manifest", "ownership manifest is not available")
 
-    if proposal.tool not in manifest:
+    if checked.tool not in manifest:
         # A tool declared in TOOL_ARGS but never given a manifest entry is a
         # configuration error, not an ownership violation - keep the audit
         # trail honest about which one happened. check_ownership's own
         # fail-closed behaviour for unknown tools stays as a second layer.
         return Decision(
             Verdict.DENY, "manifest",
-            f"{proposal.tool} has no ownership manifest entry",
+            f"{checked.tool} has no ownership manifest entry",
         )
 
-    if not check_ownership(proposal, session, manifest):
+    if not check_ownership(checked, session, manifest):
         return Decision(
             Verdict.DENY, "ownership",
-            f"{proposal.args} is not accessible to {session.customer_id}",
+            f"{checked.args} is not accessible to {session.customer_id}",
         )
 
-    if proposal.tool in ELEVATED_BLOCKED and session.risk_tier != "normal":
+    if checked.tool in ELEVATED_BLOCKED and session.risk_tier != "normal":
         # Fail closed on the risk tier too: only a recognised "normal" tier is
         # treated as unrestricted. Any other value - "elevated", a typo, a
         # future tier nobody taught this function about - is restricted.
         return Decision(
             Verdict.ESCALATE, "risk_tier",
-            f"{proposal.tool} requires a human unless risk_tier is 'normal'",
+            f"{checked.tool} requires a human unless risk_tier is 'normal'",
         )
 
     if budget.loop_exhausted or budget.tools_exhausted:
         return Decision(Verdict.ESCALATE, "budget", "step or tool-call budget exhausted")
 
-    return Decision(Verdict.ALLOW, "allow", f"{proposal.tool} permitted for {session.customer_id}")
+    return Decision(Verdict.ALLOW, "allow", f"{checked.tool} permitted for {session.customer_id}")

@@ -130,7 +130,9 @@ def test_str_subclass_dict_key_is_denied():
     already denied for an unrelated reason (an absent key, not a
     masqueraded one) - so that version would have passed even at commit
     fe88671, before the type-identity guard existed, and proved nothing.
-    This version's discriminating power is confirmed below."""
+    That this version discriminates was verified by running it against the
+    code at fe88671; the evidence lives in the task report, not in a test
+    that re-implements fe88671's logic and then asserts against itself."""
 
     class EvilKey(str):
         def __eq__(self, other):
@@ -145,34 +147,6 @@ def test_str_subclass_dict_key_is_denied():
     )
     assert decision.verdict is Verdict.DENY
     assert decision.rule_id == "arguments"
-
-
-def test_str_subclass_dict_key_attack_fails_at_fe88671():
-    """Confirms the regression note above: replaying the same EvilKey
-    against fe88671's (pre-type-identity-guard) argument-checking logic
-    directly reaches ALLOW, proving the strengthened test above genuinely
-    discriminates between "has the fix" and "does not"."""
-
-    class EvilKey(str):
-        def __eq__(self, other):
-            return other == "query"
-
-        def __hash__(self):
-            return hash("query")
-
-    args = {EvilKey("customer_id"): "CUST-99"}
-    expected_args = TOOL_ARGS["search_ticket_history"]  # {"query": str}
-
-    # fe88671's logic, reproduced inline (no isinstance(manifest, dict) or
-    # type(key) is str guard existed yet):
-    undeclared = sorted(set(args) - set(expected_args))
-    assert undeclared == [], "fe88671's set-difference sees no undeclared key"
-
-    value = args.get("query")
-    assert value == "CUST-99", "fe88671's dict.get('query') is fooled by EvilKey"
-    assert isinstance(value, str), "fe88671's isinstance check lets the fetched value through"
-    # -> fe88671 would proceed to check_ownership, which for an Injected
-    # tool like search_ticket_history returns True unconditionally -> ALLOW.
 
 
 def test_dict_subclass_hiding_undeclared_keys_via_iter_is_denied():
@@ -233,6 +207,129 @@ def test_dict_subclass_manifest_is_denied():
                         SESSION, fresh_budget(), LyingManifest(MANIFEST))
     assert decision.verdict is Verdict.DENY
     assert decision.rule_id == "manifest"
+
+
+def test_stateful_proposal_subclass_is_denied():
+    """CRITICAL: the proposal object ITSELF is untrusted input. A Proposal
+    subclass whose `tool` and `args` are properties can hand back a plain
+    str and a plain dict - passing every `type(...) is str` / `type(...) is
+    dict` check - and hand back *different* plain values on the next read.
+    Before the fix the gate read `proposal.tool` seven times and
+    `proposal.args` four times, so the values it validated and the values it
+    decided about were not required to be the same ones: it returned
+    "ALLOW search_ticket_history" for the object below while a dispatcher
+    reading it afterwards got `lookup_order {"order_id": "ORD-7777"}`,
+    another customer's order."""
+
+    class Shifty(Proposal):
+        def __init__(self):
+            object.__setattr__(self, "_tool_reads", 0)
+            object.__setattr__(self, "_args_reads", 0)
+
+        @property
+        def tool(self):
+            n = self._tool_reads
+            object.__setattr__(self, "_tool_reads", n + 1)
+            return "search_ticket_history" if n < 7 else "lookup_order"
+
+        @property
+        def args(self):
+            n = self._args_reads
+            object.__setattr__(self, "_args_reads", n + 1)
+            return {"query": "late"} if n < 4 else {"order_id": "ORD-7777"}
+
+    decision = evaluate(Shifty(), SESSION, fresh_budget(), MANIFEST)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "proposal_shape"
+
+    # The payload is real, and this half of the test does not depend on how
+    # many times the gate happens to read: the same object answers one way
+    # while it is being checked and another way to whoever reads it next.
+    payload = Shifty()
+    reads = [(payload.tool, payload.args) for _ in range(8)]
+    assert reads[0] == ("search_ticket_history", {"query": "late"})
+    assert reads[-1] == ("lookup_order", {"order_id": "ORD-7777"})
+
+
+def test_evaluate_reads_the_caller_object_only_once():
+    """Structural guard for the snapshot, and the reason the class above is
+    closed rather than patched: every attribute of the untrusted proposal is
+    read exactly once, at the top of _evaluate, and the rules work from the
+    validated copy. A future edit that puts `proposal.tool` back into (say)
+    a reason string re-opens the split-read gap without failing any
+    behavioural test - so it is asserted directly on the source."""
+    import ast
+    import inspect
+
+    import agent.harness.gate as gate_module
+
+    tree = ast.parse(inspect.getsource(gate_module))
+    body = next(node for node in ast.walk(tree)
+                if isinstance(node, ast.FunctionDef) and node.name == "_evaluate")
+    untrusted = body.args.args[0].arg  # the proposal parameter
+
+    reads = [node.attr for node in ast.walk(body)
+             if isinstance(node, ast.Attribute)
+             and isinstance(node.value, ast.Name)
+             and node.value.id == untrusted]
+
+    assert sorted(reads) == ["args", "tool"], (
+        f"_evaluate must read each attribute of `{untrusted}` exactly once "
+        f"(the snapshot); found {sorted(reads)}"
+    )
+
+
+def test_hostile_repr_raising_a_baseexception_returns_a_decision():
+    """The helper that formats an unexpected exception runs INSIDE evaluate's
+    own handler, so anything it fails to catch escapes evaluate entirely.
+    It caught `Exception`, so an object whose __repr__ raised a
+    non-Exception BaseException broke the "never raises" contract from
+    within the very code meant to uphold it."""
+
+    class Boom(BaseException):
+        """Deliberately not an Exception subclass."""
+
+    class HostileRepr(Exception):
+        def __repr__(self):
+            raise Boom("no repr for you")
+
+    def hostile_resolver(order_id):
+        raise HostileRepr("boom")
+
+    manifest = {"lookup_order": Resolve("order_id", hostile_resolver)}
+    decision = evaluate(Proposal("lookup_order", {"order_id": "ORD-9001"}),
+                        SESSION, fresh_budget(), manifest)
+    assert isinstance(decision, Decision)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "internal_error"
+    assert "HostileRepr" in decision.reason
+
+
+def test_hostile_traceback_raising_a_baseexception_returns_a_decision():
+    """Same hole, the other half of the helper: reading __traceback__ is also
+    an attribute access on a hostile object."""
+
+    class Boom(BaseException):
+        pass
+
+    class HostileTraceback(Exception):
+        @property
+        def __traceback__(self):
+            raise Boom("no traceback for you")
+
+        @__traceback__.setter
+        def __traceback__(self, value):
+            pass  # Python assigns this while raising; swallow it
+
+    def hostile_resolver(order_id):
+        raise HostileTraceback("boom")
+
+    manifest = {"lookup_order": Resolve("order_id", hostile_resolver)}
+    decision = evaluate(Proposal("lookup_order", {"order_id": "ORD-9001"}),
+                        SESSION, fresh_budget(), manifest)
+    assert isinstance(decision, Decision)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "internal_error"
 
 
 def test_non_string_tool_reports_tool_exists_not_arguments():
