@@ -33,7 +33,11 @@ def build_manifest(orders: OrderStore) -> dict:
 
 def check_ownership(proposal, session: SessionContext, manifest: dict) -> bool:
     """The gate reads a declaration; it never names a tool. A tool absent from
-    the manifest is DENIED — forgetting an entry fails closed."""
+    the manifest, or a manifest that isn't a lookup at all, is DENIED —
+    forgetting an entry (or passing a broken manifest) fails closed."""
+    if not isinstance(manifest, dict):
+        return False
+
     rule = manifest.get(proposal.tool)
 
     if rule is None:
@@ -42,11 +46,14 @@ def check_ownership(proposal, session: SessionContext, manifest: dict) -> bool:
     if isinstance(rule, Injected):
         return True
 
+    if not isinstance(proposal.args, dict):
+        return False
+
     value = proposal.args.get(rule.arg)
     if value is None:
         return False
 
     if isinstance(rule, Direct):
-        return value == session.customer_id
+        return session.customer_id == value
 
-    return rule.resolver(value) == session.customer_id
+    return session.customer_id == rule.resolver(value)

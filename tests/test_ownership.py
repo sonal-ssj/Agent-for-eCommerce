@@ -1,5 +1,3 @@
-import pytest
-
 from agent.data.stores import JsonOrderStore
 from agent.harness.gate import Proposal
 from agent.harness.ownership import build_manifest, check_ownership
@@ -46,3 +44,14 @@ def test_missing_argument_fails_closed():
 
 def test_manifest_covers_exactly_the_declared_tools():
     assert set(MANIFEST) == {"lookup_order", "check_account_status", "search_ticket_history"}
+
+
+def test_non_dict_manifest_fails_closed():
+    """A permission boundary must return a verdict, not raise, even when
+    handed something broken. A manifest that isn't a lookup at all must
+    still deny rather than crash with AttributeError."""
+    assert not check_ownership(Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, None)
+
+
+def test_non_dict_args_fails_closed():
+    assert not check_ownership(Proposal("lookup_order", None), SESSION, MANIFEST)
