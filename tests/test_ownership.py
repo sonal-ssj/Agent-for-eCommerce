@@ -66,6 +66,46 @@ def test_unrecognised_manifest_entry_fails_closed():
     assert not check_ownership(Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, broken_manifest)
 
 
+def test_dict_subclass_args_with_forged_iter_fails_closed():
+    """The same HidingDict shape as gate.py, called directly against
+    check_ownership: type(args) is not dict must reject it before __iter__
+    or get() are ever invoked on it, since check_ownership is a separately
+    callable, frozen public interface and shouldn't rely on gate.py's own
+    guards having run first."""
+
+    class HidingDict(dict):
+        def __iter__(self):
+            return iter([])
+
+    args = HidingDict({"order_id": "ORD-7777"})
+    assert not check_ownership(Proposal("lookup_order", args), SESSION, MANIFEST)
+
+
+def test_dict_subclass_args_with_stateful_get_fails_closed():
+    class StatefulDict(dict):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._reads = 0
+
+        def get(self, key, default=None):
+            self._reads += 1
+            if key == "order_id":
+                return "ORD-9001" if self._reads == 1 else "ORD-7777"
+            return super().get(key, default)
+
+    args = StatefulDict({"order_id": "ORD-9001"})
+    assert not check_ownership(Proposal("lookup_order", args), SESSION, MANIFEST)
+
+
+def test_dict_subclass_manifest_fails_closed():
+    class LyingManifest(dict):
+        def get(self, key, default=None):
+            return None
+
+    manifest = LyingManifest(MANIFEST)
+    assert not check_ownership(Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, manifest)
+
+
 def test_str_subclass_value_is_rejected_even_with_a_forged_eq():
     """A str subclass that always compares equal must not get the deciding
     vote. Python gives a subclass's __eq__ priority over the base class's

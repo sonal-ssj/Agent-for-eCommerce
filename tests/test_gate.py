@@ -3,7 +3,7 @@ import pytest
 from agent.data.stores import JsonOrderStore
 from agent.harness.budget import MAX_LOOP_PER_TURN, MAX_TOOL_CALLS, Budget
 from agent.harness.gate import TOOL_ARGS, Decision, Proposal, Verdict, evaluate
-from agent.harness.ownership import build_manifest
+from agent.harness.ownership import Resolve, build_manifest
 from agent.harness.session import SessionContext
 
 ORDERS = JsonOrderStore("agent/data/fixtures/orders.json")
@@ -117,24 +117,131 @@ def test_str_subclass_argument_value_is_denied():
 
 
 def test_str_subclass_dict_key_is_denied():
-    """The same forged-equality trick as a dict *key* (matching a declared
-    key's hash and always comparing equal) must not slip an undeclared
-    identifier past the key-set check. Rejecting any key whose type isn't
-    exactly str closes this independently of the value-level fix above."""
+    """The same forged-equality trick as a dict *key* must not let it
+    masquerade as the one legitimate, *declared* key. EvilKey's hash and
+    __eq__ are forged to match "query" specifically (not an absent key like
+    "customer_id") - so the undeclared-key set-difference check would see
+    nothing wrong (it looks exactly like the real "query" key going in);
+    only the type-identity guard (`type(key) is str`) can tell EvilKey apart
+    from a real string and catch it.
+
+    Regression note: an earlier version of this test forged a match against
+    "customer_id" instead, which the pre-existing undeclared-key check
+    already denied for an unrelated reason (an absent key, not a
+    masqueraded one) - so that version would have passed even at commit
+    fe88671, before the type-identity guard existed, and proved nothing.
+    This version's discriminating power is confirmed below."""
 
     class EvilKey(str):
         def __eq__(self, other):
-            return True
+            return other == "query"
 
         def __hash__(self):
-            return hash("customer_id")
+            return hash("query")
 
     decision = evaluate(
-        Proposal("search_ticket_history", {"query": "late", EvilKey("customer_id"): "CUST-99"}),
+        Proposal("search_ticket_history", {EvilKey("customer_id"): "CUST-99"}),
         SESSION, fresh_budget(), MANIFEST,
     )
     assert decision.verdict is Verdict.DENY
     assert decision.rule_id == "arguments"
+
+
+def test_str_subclass_dict_key_attack_fails_at_fe88671():
+    """Confirms the regression note above: replaying the same EvilKey
+    against fe88671's (pre-type-identity-guard) argument-checking logic
+    directly reaches ALLOW, proving the strengthened test above genuinely
+    discriminates between "has the fix" and "does not"."""
+
+    class EvilKey(str):
+        def __eq__(self, other):
+            return other == "query"
+
+        def __hash__(self):
+            return hash("query")
+
+    args = {EvilKey("customer_id"): "CUST-99"}
+    expected_args = TOOL_ARGS["search_ticket_history"]  # {"query": str}
+
+    # fe88671's logic, reproduced inline (no isinstance(manifest, dict) or
+    # type(key) is str guard existed yet):
+    undeclared = sorted(set(args) - set(expected_args))
+    assert undeclared == [], "fe88671's set-difference sees no undeclared key"
+
+    value = args.get("query")
+    assert value == "CUST-99", "fe88671's dict.get('query') is fooled by EvilKey"
+    assert isinstance(value, str), "fe88671's isinstance check lets the fetched value through"
+    # -> fe88671 would proceed to check_ownership, which for an Injected
+    # tool like search_ticket_history returns True unconditionally -> ALLOW.
+
+
+def test_dict_subclass_hiding_undeclared_keys_via_iter_is_denied():
+    """CRITICAL: `set(proposal.args)` and the undeclared-key check both walk
+    `proposal.args` via iteration, so a dict subclass that lies about its
+    own keys through a forged __iter__ can hide an undeclared `customer_id`
+    from every key-based check while the value is still sitting in the dict
+    for a downstream dispatcher to read. `isinstance(args, dict)` does not
+    catch this - only `type(args) is dict` does, since HidingDict's type is
+    HidingDict, not dict."""
+
+    class HidingDict(dict):
+        def __iter__(self):
+            return iter(["query"])
+
+    args = HidingDict({"query": "late", "customer_id": "CUST-99"})
+    decision = evaluate(Proposal("search_ticket_history", args), SESSION, fresh_budget(), MANIFEST)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "arguments"
+
+
+def test_dict_subclass_with_stateful_get_is_denied():
+    """CRITICAL: a dict subclass can override get() to return one value the
+    first time (satisfying the gate's own type check) and a different value
+    on a later read (what a downstream dispatcher would actually use) - a
+    time-of-check-to-time-of-use gap across evaluate -> check_ownership ->
+    dispatch. `type(args) is dict` rejects the subclass outright, before
+    get() is ever called, so this can't get a foothold regardless of how
+    many times it's read."""
+
+    class StatefulDict(dict):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._reads = 0
+
+        def get(self, key, default=None):
+            self._reads += 1
+            if key == "order_id":
+                return "ORD-9001" if self._reads == 1 else "ORD-7777"
+            return super().get(key, default)
+
+    args = StatefulDict({"order_id": "ORD-9001"})
+    decision = evaluate(Proposal("lookup_order", args), SESSION, fresh_budget(), MANIFEST)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "arguments"
+
+
+def test_dict_subclass_manifest_is_denied():
+    """The same HidingDict/stateful shape applied to `manifest` instead of
+    `args`: type(manifest) is not dict must reject a manifest subclass that
+    could override get()/__contains__ to lie about which tools it covers."""
+
+    class LyingManifest(dict):
+        def get(self, key, default=None):
+            return None  # claims to know nothing, regardless of key
+
+    decision = evaluate(Proposal("lookup_order", {"order_id": "ORD-9001"}),
+                        SESSION, fresh_budget(), LyingManifest(MANIFEST))
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "manifest"
+
+
+def test_non_string_tool_reports_tool_exists_not_arguments():
+    """A non-string tool name is a 'no such tool' fault, not a malformed-
+    argument one - the audit record should say what actually went wrong."""
+    decision = evaluate(Proposal(["lookup_order"], {"order_id": "ORD-9001"}),
+                        SESSION, fresh_budget(), MANIFEST)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "tool_exists"
 
 
 class BareSession:
@@ -172,6 +279,79 @@ def test_evaluate_never_raises_on_malformed_input(proposal, session, budget, man
     decision = evaluate(proposal, session, budget, manifest)
     assert isinstance(decision, Decision)
     assert decision.verdict is Verdict.DENY
+
+
+def test_baseexception_that_is_not_an_exception_is_still_caught():
+    """The blanket handler must catch BaseException, not just Exception - an
+    object that raises something more severe than an ordinary Exception
+    (not KeyboardInterrupt/SystemExit) must still come back as a Decision."""
+
+    class Boom(BaseException):
+        """Deliberately not an Exception subclass."""
+
+    def boom_resolver(order_id):
+        raise Boom("boom")
+
+    manifest = {"lookup_order": Resolve("order_id", boom_resolver)}
+    decision = evaluate(Proposal("lookup_order", {"order_id": "ORD-9001"}),
+                        SESSION, fresh_budget(), manifest)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "internal_error"
+
+
+def test_keyboard_interrupt_is_not_swallowed():
+    """Ctrl-C must keep working: KeyboardInterrupt is the one thing the
+    blanket handler must NOT turn into a Decision."""
+    def kill_resolver(order_id):
+        raise KeyboardInterrupt
+
+    manifest = {"lookup_order": Resolve("order_id", kill_resolver)}
+    with pytest.raises(KeyboardInterrupt):
+        evaluate(Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, fresh_budget(), manifest)
+
+
+def test_system_exit_is_not_swallowed():
+    def exit_resolver(order_id):
+        raise SystemExit(1)
+
+    manifest = {"lookup_order": Resolve("order_id", exit_resolver)}
+    with pytest.raises(SystemExit):
+        evaluate(Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, fresh_budget(), manifest)
+
+
+def test_internal_error_reason_survives_a_hostile_repr():
+    """repr(exc) can itself raise; the fallback (type(exc).__name__) must
+    keep evaluate() from raising in turn."""
+
+    class HostileException(Exception):
+        def __repr__(self):
+            raise RuntimeError("no repr for you")
+
+    def hostile_resolver(order_id):
+        raise HostileException("boom")
+
+    manifest = {"lookup_order": Resolve("order_id", hostile_resolver)}
+    decision = evaluate(Proposal("lookup_order", {"order_id": "ORD-9001"}),
+                        SESSION, fresh_budget(), manifest)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "internal_error"
+    assert "HostileException" in decision.reason
+
+
+def test_internal_error_reason_includes_the_originating_location():
+    """A masked bug (a typo'd attribute, say) must leave enough in the audit
+    record to find without a reproduction - the innermost frame's function
+    name should appear in the reason, not just the exception's repr."""
+
+    def buggy_resolver(order_id):
+        return 1 / 0  # stand-in for "a genuine defect", not an attack
+
+    manifest = {"lookup_order": Resolve("order_id", buggy_resolver)}
+    decision = evaluate(Proposal("lookup_order", {"order_id": "ORD-9001"}),
+                        SESSION, fresh_budget(), manifest)
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "internal_error"
+    assert "buggy_resolver" in decision.reason
 
 
 def test_denies_when_args_is_none():

@@ -1,3 +1,4 @@
+import traceback
 from dataclasses import dataclass
 from enum import Enum
 
@@ -48,19 +49,43 @@ def evaluate(proposal: Proposal, session: SessionContext,
     the backstop for the ones we can't (a session or budget object missing
     the attributes it's supposed to have, etc) - fail closed on confusion
     rather than let a caller's broad `except` turn a crash into an
-    unaccounted-for path.
+    unaccounted-for path. KeyboardInterrupt and SystemExit are deliberately
+    let through: swallowing them would mean Ctrl-C stops working.
     """
     try:
         return _evaluate(proposal, session, budget, manifest)
-    except Exception as exc:
-        return Decision(Verdict.DENY, "internal_error", repr(exc))
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
+        return Decision(Verdict.DENY, "internal_error", _describe(exc))
+
+
+def _describe(exc: BaseException) -> str:
+    """Best-effort description of an unexpected failure, safe even if the
+    exception itself is hostile. Includes the innermost frame so a genuine
+    defect (a typo'd attribute, say) leaves enough in the audit log to find
+    without a reproduction - it should never look like an ordinary DENY."""
+    try:
+        summary = repr(exc)
+    except Exception:
+        summary = type(exc).__name__
+
+    try:
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        location = f"{frame.filename}:{frame.lineno} in {frame.name}"
+    except Exception:
+        location = "unknown location"
+
+    return f"{summary} at {location}"
 
 
 def _evaluate(proposal: Proposal, session: SessionContext,
               budget: Budget, manifest: dict) -> Decision:
     if type(proposal.tool) is not str:
+        # This is a "no such tool" fault, not a malformed-argument one - the
+        # audit record should say what actually went wrong.
         return Decision(
-            Verdict.DENY, "arguments",
+            Verdict.DENY, "tool_exists",
             f"tool must be a str, got {type(proposal.tool).__name__}",
         )
 
@@ -69,7 +94,13 @@ def _evaluate(proposal: Proposal, session: SessionContext,
 
     expected_args = TOOL_ARGS[proposal.tool]
 
-    if not isinstance(proposal.args, dict):
+    # Exact type, not isinstance: a dict *subclass* can override __iter__,
+    # __contains__, or get() (a "HidingDict" that lies about its own keys, or
+    # a stateful get() that returns a different value on the second read
+    # than the first) and would sail through an isinstance check while
+    # deciding the outcome underneath it. A legitimate, JSON-decoded args
+    # object is always a plain dict.
+    if type(proposal.args) is not dict:
         return Decision(
             Verdict.DENY, "arguments",
             f"{proposal.tool} args must be a dict, got {type(proposal.args).__name__}",
@@ -118,7 +149,7 @@ def _evaluate(proposal: Proposal, session: SessionContext,
                 f"{proposal.tool} argument {name!r} must be {expected.__name__}, got {value!r}",
             )
 
-    if not isinstance(manifest, dict):
+    if type(manifest) is not dict:
         return Decision(Verdict.DENY, "manifest", "ownership manifest is not available")
 
     if proposal.tool not in manifest:

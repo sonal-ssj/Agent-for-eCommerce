@@ -38,8 +38,17 @@ def check_ownership(proposal, session: SessionContext, manifest: dict) -> bool:
     manifest entry that isn't a recognised ownership shape (Resolve, Direct,
     Injected) is denied explicitly rather than falling through to whichever
     branch happens to run last - an unguarded "else" here would be the exact
-    fail-open shape this function exists to avoid."""
-    if not isinstance(manifest, dict):
+    fail-open shape this function exists to avoid. (This whitelist check is
+    the one place isinstance is still correct: manifest entries are built
+    internally by build_manifest, never by the model, so there's no
+    subclass to spoof. If a fourth rule shape is ever added, it must be
+    added to this tuple explicitly, or it would silently fall through to
+    the "deny" branch below - fail closed, not fail open, but still worth
+    remembering.)"""
+    # Exact type, not isinstance: a dict *subclass* manifest could override
+    # __contains__ or get() and decide the outcome underneath the check
+    # below (the same "HidingDict" shape as proposal.args - see gate.py).
+    if type(manifest) is not dict:
         return False
 
     rule = manifest.get(proposal.tool)
@@ -50,7 +59,10 @@ def check_ownership(proposal, session: SessionContext, manifest: dict) -> bool:
     if not isinstance(rule, (Direct, Resolve)):
         return False
 
-    if not isinstance(proposal.args, dict):
+    # Same reasoning as manifest above: a dict subclass here could lie about
+    # its own keys/values to whichever caller invokes check_ownership
+    # directly, independent of whatever gate.py already checked.
+    if type(proposal.args) is not dict:
         return False
 
     value = proposal.args.get(rule.arg)
