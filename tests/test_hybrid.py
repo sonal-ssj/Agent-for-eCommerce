@@ -139,7 +139,12 @@ def test_stub_abstaining_backend_contributes_no_document_to_output():
     assert result.chunks[0].doc_id == "good-doc"
 
 
-def test_stub_one_abstains_confident_backend_in_grey_band_sets_needs_llm_check():
+def test_stub_one_abstains_contributing_backend_needing_llm_check_sets_it_on_hybrid():
+    """Task 6 removed the grey band: a backend's needs_llm_check is now just
+    `not abstained` (everything surviving its floor gets an LLM relevance
+    check). Hybrid still just ORs this across whichever backends contributed
+    -- pinned here with stub results so it doesn't depend on either backend's
+    actual floor placement."""
     lexical = RetrievalResult(
         chunks=[Chunk(doc_id="off-topic", text="off", score=0.4, retriever="bm25")],
         abstained=True,

@@ -9,9 +9,16 @@ from agent.knowledge.models import Chunk, RetrievalResult
 MODEL = "all-MiniLM-L6-v2"
 
 # Cosine similarity is well behaved for ranking and poorly calibrated as an
-# absolute measure, so these differ from the BM25 values. Calibrated in Task 6.
-TAU_LOW = 0.25
-TAU_HIGH = 0.45
+# absolute measure, so this differs from the BM25 value. Calibrated in Task 6.
+# This is a conservative garbage floor only -- it catches "nothing retrieved
+# at all", not relevance. Hard negatives that share vocabulary with a document
+# (e.g. "restocking fee for an international return" against
+# return-window.md) score above this floor and are expected to pass it; the
+# LLM relevance check downstream is what catches those, since a score cannot
+# tell "shares vocabulary with this document" from "is answered by this
+# document". Set well below the lowest covered score (0.4975) and above the
+# easy negatives (0.2557).
+TAU_FLOOR = 0.32
 
 
 class VectorRetriever:
@@ -48,8 +55,12 @@ class VectorRetriever:
             )
         ]
         top = chunks[0].score if chunks else 0.0
+        abstained = top < TAU_FLOOR
         return RetrievalResult(
             chunks=chunks,
-            abstained=top < TAU_LOW,
-            needs_llm_check=TAU_LOW <= top < TAU_HIGH,
+            abstained=abstained,
+            # No grey band. Everything above the floor gets an LLM relevance
+            # check, because a score cannot tell "shares vocabulary with this
+            # document" from "is answered by this document".
+            needs_llm_check=not abstained,
         )

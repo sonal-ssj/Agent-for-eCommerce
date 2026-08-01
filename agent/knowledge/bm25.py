@@ -8,9 +8,16 @@ from agent.knowledge.models import Chunk, RetrievalResult
 K1 = 1.5
 B = 0.75
 
-# Calibrated in Task 6 against the uncovered customs question.
-TAU_LOW = 1.0    # below this: nothing relevant
-TAU_HIGH = 3.0   # above this: clearly relevant. between them: grey band.
+# Calibrated in Task 6. This is a conservative garbage floor only -- it
+# catches the "nothing retrieved at all" case (score ~= 0), not relevance.
+# Hard negatives that share vocabulary with a document (e.g. "restocking fee
+# for an international return" against return-window.md, which mentions
+# "restocking", "fee", "return") score well above this floor and are expected
+# to pass it; the LLM relevance check downstream is what catches those, since
+# a score cannot tell "shares vocabulary with this document" from "is
+# answered by this document". Set well below the lowest covered score (1.3865)
+# and above the easy negatives (0.0000).
+TAU_FLOOR = 0.35
 
 
 def tokenize(text: str) -> list[str]:
@@ -72,8 +79,12 @@ class BM25Retriever:
             reverse=True,
         )[:k]
         top = scored[0].score if scored else 0.0
+        abstained = top < TAU_FLOOR
         return RetrievalResult(
             chunks=scored,
-            abstained=top < TAU_LOW,
-            needs_llm_check=TAU_LOW <= top < TAU_HIGH,
+            abstained=abstained,
+            # No grey band. Everything above the floor gets an LLM relevance
+            # check, because a score cannot tell "shares vocabulary with this
+            # document" from "is answered by this document".
+            needs_llm_check=not abstained,
         )
