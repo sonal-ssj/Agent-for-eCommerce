@@ -47,3 +47,70 @@ def test_events_are_readable_back(tmp_path):
     tracer = Tracer(str(path))
     tracer.emit(TraceEvent(ticket_id="TKT-1", node="gate", verdict="ALLOW"))
     assert [e["verdict"] for e in tracer.events()] == ["ALLOW"]
+
+
+def test_events_skips_truncated_final_line(tmp_path, capsys):
+    """A process killed mid-emit leaves a truncated final JSONL line. events()
+    must not raise on it -- the run that died is the run most worth reading
+    back -- but it must not silently drop it either."""
+    path = tmp_path / "trace.jsonl"
+    tracer = Tracer(str(path), echo=False)
+    tracer.emit(TraceEvent(ticket_id="TKT-1", node="gate", verdict="ALLOW"))
+    tracer.emit(TraceEvent(ticket_id="TKT-1", node="decide", verdict="DENY"))
+    with path.open("a") as handle:
+        handle.write('{"ticket_id": "TKT-1", "nod')  # deliberately truncated
+
+    events = tracer.events()
+
+    assert [e["verdict"] for e in events] == ["ALLOW", "DENY"]
+    captured = capsys.readouterr()
+    assert "3" in captured.err  # names the malformed line number
+
+
+def test_emit_never_raises_on_circular_reference(tmp_path):
+    """emit() is total: even a field that json can't ever serialise (a
+    circular reference) must not crash the run it is auditing."""
+    path = tmp_path / "trace.jsonl"
+    tracer = Tracer(str(path), echo=False)
+    circular: dict = {}
+    circular["self"] = circular
+
+    tracer.emit(TraceEvent(ticket_id="TKT-1", node="decide", payload=circular))
+
+    events = tracer.events()
+    assert len(events) == 1
+    assert events[0]["ticket_id"] == "TKT-1"
+    assert events[0]["node"] == "decide"
+    assert "trace_error" in events[0]
+
+
+def test_console_line_includes_ticket_id():
+    """The line's whole job is answering 'who accessed whose order' --
+    ticket_id is the key to that story."""
+    event = TraceEvent(ticket_id="TKT-42", node="gate", verdict="ALLOW")
+    line = event.to_line()
+    assert "TKT-42" in line
+
+
+def test_long_node_name_does_not_crowd_out_summary_fields():
+    """Node is truncated, not just padded, so an unexpectedly long node name
+    can't push verdict/rule_id past the line's length cutoff."""
+    event = TraceEvent(
+        ticket_id="TKT-1",
+        node="an_unexpectedly_long_node_name_for_this_field",
+        verdict="DENY",
+        rule_id="ownership",
+    )
+    line = event.to_line()
+    assert "DENY" in line
+    assert "ownership" in line
+
+
+def test_echo_false_produces_no_stdout(tmp_path, capsys):
+    """Later tasks construct Tracer(..., echo=False) in every test fixture;
+    that must actually suppress console output."""
+    path = tmp_path / "trace.jsonl"
+    tracer = Tracer(str(path), echo=False)
+    tracer.emit(TraceEvent(ticket_id="TKT-1", node="gate", verdict="ALLOW"))
+    captured = capsys.readouterr()
+    assert captured.out == ""

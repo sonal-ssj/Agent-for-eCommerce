@@ -1,8 +1,10 @@
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 SUMMARY_FIELDS = ("verdict", "rule_id", "intents", "retriever", "tool", "doc_id", "reason")
+NODE_WIDTH = 9
 
 
 class TraceEvent:
@@ -23,7 +25,11 @@ class TraceEvent:
         summary = " · ".join(
             f"{key}={self.fields[key]}" for key in SUMMARY_FIELDS if key in self.fields
         )
-        return f"{self.node:9} {summary}"[:199]
+        # Node is truncated (not just padded) to a fixed width so an
+        # unexpectedly long node name can never crowd the summary fields
+        # (verdict/rule_id — the audit-relevant part) past the line cutoff.
+        node = f"{self.node[:NODE_WIDTH]:{NODE_WIDTH}}"
+        return f"{self.ticket_id} {node} {summary}"[:199]
 
 
 class Tracer:
@@ -37,12 +43,44 @@ class Tracer:
         self._echo = echo
 
     def emit(self, event: TraceEvent) -> None:
+        # emit() must never raise: the audit trace can never be the thing
+        # that takes down the run it is auditing. `default=str` only covers
+        # values json.dumps can't natively encode; it does not cover a
+        # value whose own __str__ raises, or a circular reference. If
+        # serialisation fails for any reason, fall back to a degraded but
+        # valid record that still names the ticket/node and carries the
+        # failure itself, so the event is visible rather than silently lost.
+        try:
+            line = event.to_json()
+        except Exception as exc:
+            line = json.dumps(
+                {"ticket_id": event.ticket_id, "node": event.node, "trace_error": repr(exc)},
+                default=str,
+            )
         with self._path.open("a") as handle:
-            handle.write(event.to_json() + "\n")
+            handle.write(line + "\n")
         if self._echo:
-            print(event.to_line())
+            try:
+                print(event.to_line())
+            except Exception as exc:
+                print(f"{event.node:{NODE_WIDTH}} <trace_error={exc!r}>")
 
     def events(self) -> list[dict]:
         if not self._path.exists():
             return []
-        return [json.loads(line) for line in self._path.read_text().splitlines() if line]
+        result = []
+        for line_number, line in enumerate(self._path.read_text().splitlines(), start=1):
+            if not line:
+                continue
+            try:
+                result.append(json.loads(line))
+            except json.JSONDecodeError:
+                # A process killed mid-emit leaves a truncated final line.
+                # Skip it rather than raising (the run that died is the run
+                # most worth reading back) but never silently: name the
+                # line so a reader knows data was lost, not just missing.
+                print(
+                    f"Tracer: skipping malformed trace line {line_number} in {self._path}",
+                    file=sys.stderr,
+                )
+        return result
