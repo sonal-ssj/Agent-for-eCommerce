@@ -26,7 +26,7 @@ class Budget:
 
     def record_proposal(self, tool: str, args: dict) -> bool:
         """Returns True if this exact proposal has already been made this turn."""
-        key = f"{tool}:{json.dumps(args, sort_keys=True)}"
+        key = f"{tool}:{json.dumps(args, sort_keys=True, default=repr)}"
         repeated = key in self._seen
         self._seen.add(key)
         return repeated

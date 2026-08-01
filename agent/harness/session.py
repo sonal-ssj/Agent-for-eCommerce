@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from agent.data.stores import AccountStore
 
+KNOWN_STANDINGS = {"active", "flagged", "suspended"}
 ELEVATED_STANDINGS = {"flagged", "suspended"}
 
 
@@ -23,6 +24,10 @@ def open_session(customer_id: str, channel: str, accounts: AccountStore) -> Sess
     account = accounts.get(customer_id)
     if account is None:
         raise ValueError(f"unknown customer {customer_id!r}")
+    if account.standing not in KNOWN_STANDINGS:
+        raise ValueError(
+            f"unrecognised standing {account.standing!r} for customer {customer_id!r}"
+        )
     return SessionContext(
         session_id=f"SES-{uuid.uuid4().hex[:8]}",
         customer_id=customer_id,
