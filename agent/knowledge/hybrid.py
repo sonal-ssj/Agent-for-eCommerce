@@ -1,0 +1,51 @@
+from agent.knowledge.bm25 import BM25Retriever
+from agent.knowledge.models import Chunk, RetrievalResult
+from agent.knowledge.vector import VectorRetriever
+
+RRF_K = 60
+
+
+class HybridRetriever:
+    """Abstention is decided BEFORE fusion, on raw per-backend scores.
+
+    Reciprocal-rank fusion scores a document by its rank, not its relevance: a
+    document ranked first in both lists always scores 1/61 + 1/61, whether it
+    answers the question perfectly or is entirely off topic. No threshold can
+    work on that. So each backend decides "is anything here relevant?" using
+    its own calibrated threshold, and RRF is left to do only what it is good
+    at — ordering what already survived.
+    """
+
+    name = "hybrid"
+
+    def __init__(self, corpus_dir: str) -> None:
+        self._bm25 = BM25Retriever(corpus_dir)
+        self._vector = VectorRetriever(corpus_dir)
+
+    def retrieve(self, query: str, k: int = 3) -> RetrievalResult:
+        lexical = self._bm25.retrieve(query, k=k)
+        semantic = self._vector.retrieve(query, k=k)
+
+        if lexical.abstained and semantic.abstained:
+            return RetrievalResult(chunks=[], abstained=True, needs_llm_check=False)
+
+        ranks: dict[str, float] = {}
+        texts: dict[str, str] = {}
+        for result in (lexical, semantic):
+            for rank, chunk in enumerate(result.chunks, start=1):
+                ranks[chunk.doc_id] = ranks.get(chunk.doc_id, 0.0) + 1.0 / (RRF_K + rank)
+                texts[chunk.doc_id] = chunk.text
+
+        fused = sorted(
+            (Chunk(doc_id=doc_id, text=texts[doc_id], score=score, retriever=self.name)
+             for doc_id, score in ranks.items()),
+            key=lambda c: c.score,
+            reverse=True,
+        )[:k]
+
+        return RetrievalResult(
+            chunks=fused,
+            abstained=False,
+            # The fused score cannot answer this, so defer to the backends.
+            needs_llm_check=lexical.needs_llm_check or semantic.needs_llm_check,
+        )
