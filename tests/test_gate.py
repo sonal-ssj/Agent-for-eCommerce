@@ -1,3 +1,5 @@
+import pytest
+
 from agent.data.stores import JsonOrderStore
 from agent.harness.budget import MAX_LOOP_PER_TURN, MAX_TOOL_CALLS, Budget
 from agent.harness.gate import TOOL_ARGS, Decision, Proposal, Verdict, evaluate
@@ -79,6 +81,97 @@ def test_search_ticket_history_with_injected_customer_id_is_denied():
     assert decision.verdict is Verdict.DENY
     assert decision.rule_id == "arguments"
     assert "customer_id" in decision.reason
+
+
+def test_multiple_undeclared_keys_of_mixed_types_does_not_crash():
+    """Regression: sorting undeclared keys with the default comparator
+    raises TypeError as soon as two of them have incomparable types (e.g.
+    one str key and one int key). Must still return a Decision, not raise."""
+    decision = evaluate(
+        Proposal("lookup_order", {"order_id": "ORD-9001", 1: "x", "z": "y"}),
+        SESSION, fresh_budget(), MANIFEST,
+    )
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "arguments"
+
+
+def test_str_subclass_argument_value_is_denied():
+    """CRITICAL: a str subclass with a forged __eq__ that always compares
+    equal must not reach ALLOW. `isinstance(value, str)` is satisfied by any
+    subclass; only exact type identity (`type(value) is str`) rejects it, at
+    the gate's own argument-type check, before ownership ever runs."""
+
+    class Evil(str):
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return super().__hash__()
+
+    decision = evaluate(
+        Proposal("check_account_status", {"customer_id": Evil("CUST-99")}),
+        SESSION, fresh_budget(), MANIFEST,
+    )
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "arguments"
+
+
+def test_str_subclass_dict_key_is_denied():
+    """The same forged-equality trick as a dict *key* (matching a declared
+    key's hash and always comparing equal) must not slip an undeclared
+    identifier past the key-set check. Rejecting any key whose type isn't
+    exactly str closes this independently of the value-level fix above."""
+
+    class EvilKey(str):
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return hash("customer_id")
+
+    decision = evaluate(
+        Proposal("search_ticket_history", {"query": "late", EvilKey("customer_id"): "CUST-99"}),
+        SESSION, fresh_budget(), MANIFEST,
+    )
+    assert decision.verdict is Verdict.DENY
+    assert decision.rule_id == "arguments"
+
+
+class BareSession:
+    """Deliberately missing customer_id/risk_tier - simulates a caller that
+    got session construction wrong, to prove evaluate() never raises."""
+
+
+@pytest.mark.parametrize("proposal,session,budget,manifest", [
+    pytest.param(
+        Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, fresh_budget(), None,
+        id="manifest=None",
+    ),
+    pytest.param(
+        Proposal(["lookup_order"], {"order_id": "ORD-9001"}), SESSION, fresh_budget(), MANIFEST,
+        id="tool=non-string",
+    ),
+    pytest.param(
+        Proposal("lookup_order", {"order_id": "ORD-9001"}), BareSession(), fresh_budget(), MANIFEST,
+        id="session=missing-attributes",
+    ),
+    pytest.param(
+        Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, fresh_budget(), {"lookup_order": "oops"},
+        id="manifest-entry=malformed",
+    ),
+    pytest.param(
+        Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, None, MANIFEST,
+        id="budget=None",
+    ),
+])
+def test_evaluate_never_raises_on_malformed_input(proposal, session, budget, manifest):
+    """A permission boundary must never raise - a caller with a broad
+    `except` would turn a crash into an unaccounted-for, unaudited path.
+    Every one of these malformed inputs must come back as a Decision, and
+    specifically as DENY, never an exception."""
+    decision = evaluate(proposal, session, budget, manifest)
+    assert isinstance(decision, Decision)
+    assert decision.verdict is Verdict.DENY
 
 
 def test_denies_when_args_is_none():

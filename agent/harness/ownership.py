@@ -34,23 +34,31 @@ def build_manifest(orders: OrderStore) -> dict:
 def check_ownership(proposal, session: SessionContext, manifest: dict) -> bool:
     """The gate reads a declaration; it never names a tool. A tool absent from
     the manifest, or a manifest that isn't a lookup at all, is DENIED —
-    forgetting an entry (or passing a broken manifest) fails closed."""
+    forgetting an entry (or passing a broken manifest) fails closed. A
+    manifest entry that isn't a recognised ownership shape (Resolve, Direct,
+    Injected) is denied explicitly rather than falling through to whichever
+    branch happens to run last - an unguarded "else" here would be the exact
+    fail-open shape this function exists to avoid."""
     if not isinstance(manifest, dict):
         return False
 
     rule = manifest.get(proposal.tool)
 
-    if rule is None:
-        return False
-
     if isinstance(rule, Injected):
         return True
+
+    if not isinstance(rule, (Direct, Resolve)):
+        return False
 
     if not isinstance(proposal.args, dict):
         return False
 
     value = proposal.args.get(rule.arg)
-    if value is None:
+    # Identifiers are always plain strings. A str *subclass* with a forged
+    # __eq__ (e.g. one that always compares equal) would otherwise get the
+    # deciding vote below via Python's subclass-reflection rule, regardless
+    # of which operand is written first - exact type identity closes it.
+    if type(value) is not str:
         return False
 
     if isinstance(rule, Direct):

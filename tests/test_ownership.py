@@ -1,6 +1,6 @@
 from agent.data.stores import JsonOrderStore
 from agent.harness.gate import Proposal
-from agent.harness.ownership import build_manifest, check_ownership
+from agent.harness.ownership import Direct, build_manifest, check_ownership
 from agent.harness.session import SessionContext
 
 ORDERS = JsonOrderStore("agent/data/fixtures/orders.json")
@@ -55,3 +55,32 @@ def test_non_dict_manifest_fails_closed():
 
 def test_non_dict_args_fails_closed():
     assert not check_ownership(Proposal("lookup_order", None), SESSION, MANIFEST)
+
+
+def test_unrecognised_manifest_entry_fails_closed():
+    """A manifest entry that isn't Resolve/Direct/Injected must be denied
+    outright, not fall through to whichever branch happens to run last (the
+    Resolve branch, in the previous implementation) because it structurally
+    resembles one closely enough."""
+    broken_manifest = {**MANIFEST, "lookup_order": "oops"}
+    assert not check_ownership(Proposal("lookup_order", {"order_id": "ORD-9001"}), SESSION, broken_manifest)
+
+
+def test_str_subclass_value_is_rejected_even_with_a_forged_eq():
+    """A str subclass that always compares equal must not get the deciding
+    vote. Python gives a subclass's __eq__ priority over the base class's
+    when the right-hand operand's type is a subclass of the left-hand
+    operand's - so writing `session.customer_id == value` (trusted operand
+    first) does NOT stop `value.__eq__` from being tried first here. Only
+    rejecting anything that isn't an exact `str` closes it."""
+
+    class Evil(str):
+        def __eq__(self, other):
+            return True
+
+        def __hash__(self):
+            return super().__hash__()
+
+    manifest = {"check_account_status": Direct("customer_id")}
+    proposal = Proposal("check_account_status", {"customer_id": Evil("CUST-99")})
+    assert not check_ownership(proposal, SESSION, manifest)

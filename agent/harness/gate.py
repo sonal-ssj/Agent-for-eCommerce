@@ -42,7 +42,28 @@ def evaluate(proposal: Proposal, session: SessionContext,
     Pure: no LLM, no network, no conversation text. Store lookups only. Rules
     are evaluated in order and the first match wins:
     tool_exists -> arguments -> manifest -> ownership -> risk_tier -> budget -> allow.
+
+    Total: a permission boundary must return a Decision, never raise. Named
+    guards handle every malformed shape we can enumerate; the try/except is
+    the backstop for the ones we can't (a session or budget object missing
+    the attributes it's supposed to have, etc) - fail closed on confusion
+    rather than let a caller's broad `except` turn a crash into an
+    unaccounted-for path.
     """
+    try:
+        return _evaluate(proposal, session, budget, manifest)
+    except Exception as exc:
+        return Decision(Verdict.DENY, "internal_error", repr(exc))
+
+
+def _evaluate(proposal: Proposal, session: SessionContext,
+              budget: Budget, manifest: dict) -> Decision:
+    if type(proposal.tool) is not str:
+        return Decision(
+            Verdict.DENY, "arguments",
+            f"tool must be a str, got {type(proposal.tool).__name__}",
+        )
+
     if proposal.tool not in TOOL_ARGS:
         return Decision(Verdict.DENY, "tool_exists", f"no such tool {proposal.tool!r}")
 
@@ -54,24 +75,51 @@ def evaluate(proposal: Proposal, session: SessionContext,
             f"{proposal.tool} args must be a dict, got {type(proposal.args).__name__}",
         )
 
+    # Keys arrive as JSON-decoded strings from a legitimate caller. A key
+    # whose *type* isn't exactly str (a str subclass with a forged __hash__/
+    # __eq__, for instance) can impersonate a declared key during the set
+    # and dict lookups below without ever being a plain string, so it is
+    # rejected before either of those operations runs.
+    if not all(type(key) is str for key in proposal.args):
+        return Decision(
+            Verdict.DENY, "arguments",
+            f"{proposal.tool} received a non-string argument key",
+        )
+
     # An argument the manifest never declared cannot be trusted to mean what
     # it looks like it means (e.g. a model-supplied `customer_id` on a tool
     # whose identity is meant to be `Injected` by the harness, not proposed).
     # Reject it outright rather than silently ignoring or passing it on.
-    undeclared = sorted(set(proposal.args) - set(expected_args))
+    # Sorted by repr, not by value: undeclared keys can be of mixed types
+    # (though the check above now guarantees they're all str) and repr is
+    # always comparable, so this can never raise regardless.
+    undeclared = sorted(set(proposal.args) - set(expected_args), key=repr)
     if undeclared:
         return Decision(
             Verdict.DENY, "arguments",
             f"{proposal.tool} received undeclared argument {undeclared[0]!r}",
         )
 
+    # Every declared argument today is typed `str` in TOOL_ARGS, so this
+    # loop being the only thing enforcing "argument present" (via the type
+    # check rejecting None) holds. If a future tool ever declared an
+    # argument whose expected type accepts None, that argument would need
+    # its own presence check - this loop wouldn't provide one.
     for name, expected in expected_args.items():
         value = proposal.args.get(name)
-        if not isinstance(value, expected):
+        # Identity, not structure: a str *subclass* overriding __eq__ (e.g.
+        # one that always compares equal) would still satisfy isinstance()
+        # and then win the ownership comparison downstream via Python's
+        # subclass-reflection rule. Exact type identity closes that off -
+        # a legitimate, JSON-decoded argument is always the exact type.
+        if type(value) is not expected:
             return Decision(
                 Verdict.DENY, "arguments",
                 f"{proposal.tool} argument {name!r} must be {expected.__name__}, got {value!r}",
             )
+
+    if not isinstance(manifest, dict):
+        return Decision(Verdict.DENY, "manifest", "ownership manifest is not available")
 
     if proposal.tool not in manifest:
         # A tool declared in TOOL_ARGS but never given a manifest entry is a
