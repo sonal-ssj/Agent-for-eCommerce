@@ -22,6 +22,12 @@ HARD_UNCOVERED = [
     "can I get a refund on the customs charge for my delivery?",
     "what is the restocking fee for an international return?",
 ]
+GARBAGE = [
+    "purple elephant xylophone",
+    "asdfgh qwerty zxcvbn",
+    "the quick brown fox jumps over the lazy dog",
+    "12345 67890",
+]
 
 
 def test_floors_are_non_negative():
@@ -65,3 +71,55 @@ def test_hard_negatives_are_documented_as_passing_the_floor(question):
     result = build_retriever("bm25", CORPUS).retrieve(question)
     assert not result.abstained
     assert result.needs_llm_check, "must reach the LLM check, which is what catches it"
+
+
+@pytest.mark.parametrize("question", EASY_UNCOVERED)
+def test_easy_negatives_pass_the_floor_and_reach_the_llm_check(question):
+    """The floor must NOT filter sensible-but-uncovered questions -- that was
+    the exact goal of the design this task replaced (a score threshold cannot
+    tell "shares vocabulary" from "is answered by"). Easy negatives are meant
+    to pass the floor just like hard negatives do; the LLM relevance check is
+    what is supposed to catch them, not the floor.
+    """
+    result = build_retriever("bm25", CORPUS).retrieve(question)
+    assert not result.abstained
+    assert result.needs_llm_check, "must reach the LLM check, which is what catches it"
+
+
+@pytest.mark.parametrize("question", GARBAGE)
+def test_garbage_abstains_at_the_vector_floor(question):
+    """This is the test that pins the floor's existence on vector: it fails
+    if TAU_FLOOR were 0.0. Garbage (non-question strings) scores well below
+    the vector floor (measured max 0.1081 against TAU_FLOOR = 0.21), so it is
+    caught here rather than spent on an LLM call.
+    """
+    result = build_retriever("vector", CORPUS).retrieve(question)
+    assert result.abstained
+
+
+@pytest.mark.parametrize("question", GARBAGE)
+def test_bm25_floor_of_zero_cannot_exclude_anything(question):
+    """Documents a real, measured consequence of BM25's TAU_FLOOR, not a bug.
+
+    One garbage string -- "the quick brown fox jumps over the lazy dog" --
+    scores 2.2176 on BM25 (see scripts/calibrate_thresholds.py output), higher
+    than 4 of 5 real covered questions, because BM25 does no stopword removal
+    and "over" happens to be rare across this 8-document corpus while
+    appearing twice in shipping-delays.md. That single measurement forces
+    garbage and covered scores to overlap on BM25, so per the calibration
+    rule ("if garbage and covered overlap, set the floor to 0.0 and let the
+    LLM check carry everything") TAU_FLOOR = 0.0 here.
+
+    A direct consequence, not chosen deliberately but following mechanically
+    from that floor value: BM25 scores are always >= 0, so `score < 0.0` can
+    never be true. BM25 cannot abstain on ANY input any more -- not just this
+    pangram, literally every possible query, including strings with zero
+    token overlap with the corpus. This test pins that reality rather than
+    asserting the (impossible-to-satisfy) "garbage abstains on bm25" shape
+    used for vector above. See the Task 6 report addendum for the full
+    finding and its cascading effect on HybridRetriever's pre-fusion
+    abstention, which requires BOTH backends to abstain and can therefore
+    also never fire through the real corpus under current calibration.
+    """
+    result = build_retriever("bm25", CORPUS).retrieve(question)
+    assert not result.abstained

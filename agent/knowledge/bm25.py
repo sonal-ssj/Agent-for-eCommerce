@@ -8,16 +8,29 @@ from agent.knowledge.models import Chunk, RetrievalResult
 K1 = 1.5
 B = 0.75
 
-# Calibrated in Task 6. This is a conservative garbage floor only -- it
-# catches the "nothing retrieved at all" case (score ~= 0), not relevance.
-# Hard negatives that share vocabulary with a document (e.g. "restocking fee
-# for an international return" against return-window.md, which mentions
-# "restocking", "fee", "return") score well above this floor and are expected
-# to pass it; the LLM relevance check downstream is what catches those, since
-# a score cannot tell "shares vocabulary with this document" from "is
-# answered by this document". Set well below the lowest covered score (1.3865)
-# and above the easy negatives (0.0000).
-TAU_FLOOR = 0.35
+# Calibrated in Task 6 against GARBAGE (non-question strings), not against
+# uncovered-but-sensible questions. This is a conservative garbage floor only
+# -- it catches the "nothing retrieved at all" case, not relevance. Sensible
+# uncovered questions (easy negatives, e.g. "do you offer corporate volume
+# discounts?") and hard negatives that share vocabulary with a document (e.g.
+# "restocking fee for an international return" against return-window.md,
+# which mentions "restocking", "fee", "return") are EXPECTED to pass this
+# floor; the LLM relevance check downstream is what catches those, since a
+# score cannot tell "shares vocabulary with this document" from "is answered
+# by this document".
+#
+# Measured garbage top-1 scores: 0.0000, 0.0000, 2.2176, 0.0000. The pangram
+# "the quick brown fox jumps over the lazy dog" scores 2.2176 against
+# shipping-delays.md -- BM25 does no stopword filtering, and "over" appears
+# twice in that document's short body ("delayed over 5 days", "delayed over
+# 14 days") and is otherwise rare across the 8-doc corpus, so it carries
+# unusually high IDF weight. That score EXCEEDS the lowest covered score
+# (1.3865, "can I cancel my subscription and get my money back?"), so no
+# floor value separates garbage from real questions on this backend. Per
+# the calibration rule for that case, the floor is set to 0.0: only a
+# literal zero-overlap top score (no shared tokens with any document at all)
+# is caught here, and the LLM relevance check carries everything else.
+TAU_FLOOR = 0.0
 
 
 def tokenize(text: str) -> list[str]:

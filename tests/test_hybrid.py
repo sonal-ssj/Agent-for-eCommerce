@@ -20,19 +20,43 @@ def test_refund_question_retrieves_refund_doc(retriever):
     assert retriever.retrieve("how long do I have to get a refund?").chunks[0].doc_id == "refund-eligibility"
 
 
-def test_abstains_on_the_uncovered_question(retriever):
-    """The whole point of pre-fusion abstention. RRF scores encode rank, not
-    relevance, so this could never be decided on the fused output."""
-    assert retriever.retrieve("who pays international customs and import duties?").abstained
+def test_uncovered_question_now_passes_through_to_the_llm_check(retriever):
+    """Task 6 recalibrated TAU_FLOOR against GARBAGE, not against sensible
+    uncovered questions. This customs question is an "easy negative" -- a
+    sensible question that happens to be uncovered -- and under that design it
+    is now SUPPOSED to survive the floor and be caught by the LLM relevance
+    check instead of the score-based floor, so it no longer abstains. (It used
+    to, under the Task-5/pre-Important-1 grey-band design this test's old name
+    described; see the Task 6 report addendum for the measurement.)
+
+    This also exposes a structural side effect of BM25's TAU_FLOOR = 0.0 (see
+    bm25.py): BM25 scores are always >= 0, so `score < 0.0` can never be true
+    -- BM25 cannot abstain on ANY input any more, not just this one. Since
+    HybridRetriever's pre-fusion abstention requires BOTH backends to abstain,
+    hybrid's abstention path is currently unreachable through the real corpus
+    under this calibration. Flagged for review in the Task 6 report addendum.
+    """
+    result = retriever.retrieve("who pays international customs and import duties?")
+    assert not result.abstained
+    assert result.needs_llm_check
 
 
 def test_does_not_abstain_on_a_covered_question(retriever):
     assert not retriever.retrieve("how long do I have to get a refund?").abstained
 
 
-def test_abstained_result_carries_no_chunks(retriever):
+def test_no_real_query_reaches_the_no_chunks_abstained_path_any_more(retriever):
+    """Same root cause as the test above: BM25's TAU_FLOOR = 0.0 makes
+    bm25.abstained permanently False, so HybridRetriever's `lexical.abstained
+    and semantic.abstained` can never be satisfied through the real corpus
+    under current calibration. The chunks-emptying abstention path this test
+    used to exercise end-to-end is only reachable via the stub tests below
+    (test_stub_both_abstain_returns_abstained_with_no_chunks), which construct
+    RetrievalResult directly rather than going through real backends. This
+    test now pins that the (former) canonical uncovered example returns real
+    chunks instead of an empty list."""
     result = retriever.retrieve("who pays international customs and import duties?")
-    assert result.chunks == []
+    assert result.chunks != []
 
 
 def test_build_retriever_returns_each_backend():
@@ -46,11 +70,17 @@ def test_build_retriever_rejects_unknown_name():
 
 
 @pytest.mark.parametrize("name", ["bm25", "vector", "hybrid"])
-def test_all_backends_abstain_on_the_uncovered_question(name):
-    """Uniform behaviour is the contract. Hybrid must not be quietly weaker
-    than the two retrievers it combines."""
+def test_all_backends_agree_the_uncovered_question_passes_through(name):
+    """Uniform behaviour is still the contract, but the behaviour itself
+    changed in Task 6: TAU_FLOOR is calibrated against garbage, not against
+    sensible-but-uncovered questions, so this customs question -- an easy
+    negative -- is expected to pass every backend's floor and reach the LLM
+    relevance check rather than abstain. Hybrid must not diverge from its two
+    constituent backends here either."""
     retriever = build_retriever(name, CORPUS)
-    assert retriever.retrieve("who pays international customs and import duties?").abstained
+    result = retriever.retrieve("who pays international customs and import duties?")
+    assert not result.abstained
+    assert result.needs_llm_check
 
 
 # --- Unit tests against stub backends -----------------------------------

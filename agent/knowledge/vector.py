@@ -9,16 +9,23 @@ from agent.knowledge.models import Chunk, RetrievalResult
 MODEL = "all-MiniLM-L6-v2"
 
 # Cosine similarity is well behaved for ranking and poorly calibrated as an
-# absolute measure, so this differs from the BM25 value. Calibrated in Task 6.
-# This is a conservative garbage floor only -- it catches "nothing retrieved
-# at all", not relevance. Hard negatives that share vocabulary with a document
-# (e.g. "restocking fee for an international return" against
-# return-window.md) score above this floor and are expected to pass it; the
-# LLM relevance check downstream is what catches those, since a score cannot
-# tell "shares vocabulary with this document" from "is answered by this
-# document". Set well below the lowest covered score (0.4975) and above the
-# easy negatives (0.2557).
-TAU_FLOOR = 0.32
+# absolute measure, so this differs from the BM25 value. Calibrated in Task 6
+# against GARBAGE (non-question strings), not against uncovered-but-sensible
+# questions. This is a conservative garbage floor only -- it catches "nothing
+# retrieved at all", not relevance. Sensible uncovered questions (easy
+# negatives) and hard negatives that share vocabulary with a document (e.g.
+# "restocking fee for an international return" against return-window.md) are
+# EXPECTED to pass this floor; the LLM relevance check downstream is what
+# catches those, since a score cannot tell "shares vocabulary with this
+# document" from "is answered by this document".
+#
+# Measured garbage top-1 scores: 0.0442, 0.1081, 0.0623, 0.0453 -- highest
+# 0.1081, comfortably below the lowest covered score (0.4975, "the item
+# arrived broken, what do I do?"). Floor set at 25% of the way from the
+# garbage ceiling to the lowest covered score, biased low per "a false abstain
+# is unrecoverable, a false pass costs one cheap call":
+# 0.1081 + (0.4975 - 0.1081) * 0.25 = 0.2054 -> 0.21.
+TAU_FLOOR = 0.21
 
 
 class VectorRetriever:

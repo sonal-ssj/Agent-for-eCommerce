@@ -56,6 +56,13 @@ class HybridRetriever:
             chunks=fused,
             abstained=False,
             # The fused score cannot answer this, so defer to the backends
-            # that actually contributed to this result.
+            # that actually contributed to this result. Since Task 6, each
+            # backend's needs_llm_check is just `not abstained`, so every
+            # contributing result here has needs_llm_check=True by
+            # construction (a backend that didn't abstain always needs the
+            # check) -- this `any(...)` is currently a tautology, not live
+            # branching logic. Kept as `any(...)` rather than hardcoded True
+            # so this still does the right thing if a backend's flag
+            # derivation ever changes independently again.
             needs_llm_check=any(result.needs_llm_check for result in contributing),
         )
