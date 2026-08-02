@@ -94,7 +94,7 @@ Tests (no API key needed — the suite uses a fake provider, `tests/fake_llm.py`
 | `agent/harness/ownership.py` | Ownership manifest; a tool absent from it is denied |
 | `agent/harness/nodes.py` | classify · retrieve · decide · gate · act · deny_feedback · respond · escalate |
 | `agent/harness/state.py` | `AgentState` (the graph's typed state) and `Deps` (injected dependencies) |
-| `agent/tools/server.py` | MCP server (FastMCP, stdio) |
+| `agent/tools/server.py` | MCP server (`mcp==2.0.0`'s `MCPServer`, stdio) |
 | `agent/tools/client.py` | Dispatches to the MCP tools, filling harness-owned identity at call time |
 | `agent/knowledge/` | Three retrievers (`bm25`, `vector`, `hybrid`) over 8 policy documents |
 | `agent/memory/history.py` | Long-term ticket history: an always-injected header plus a scoped search tool |
