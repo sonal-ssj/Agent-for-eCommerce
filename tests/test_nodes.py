@@ -127,6 +127,16 @@ def test_gate_node_writes_a_decision_into_state(tmp_path):
     state = gate_node({"proposal": {"tool": "lookup_order", "args": {"order_id": "ORD-7777"}}}, deps)
     assert state["gate_decision"]["verdict"] == "DENY"
     assert state["gate_decision"]["rule_id"] == "ownership"
+    # decision.proposal is None on every non-ALLOW verdict (see gate.py's
+    # Decision docstring) — gate_node must forward exactly that, not the
+    # caller's input proposal. A gate_node mutated to unconditionally
+    # serialise `proposal` (its own parameter) instead of consulting
+    # `decision.proposal` would put the caller's ORD-7777 dict here even on
+    # DENY, since it never looks at the verdict at all; the ALLOW-path test
+    # above cannot catch that mutation because the gate's snapshot and the
+    # caller's input are value-equal on ALLOW, so only a DENY-path check like
+    # this one can tell "used decision.proposal" apart from "used proposal".
+    assert state["gate_decision"]["proposal"] is None
 
 
 def test_gate_node_traces_every_verdict(tmp_path):
@@ -170,19 +180,18 @@ def test_act_dispatches_on_the_gates_proposal_not_the_stale_state_proposal(tmp_p
     """If state["proposal"] and state["gate_decision"]["proposal"] disagree,
     `act` must dispatch on the gate's own snapshot only — never fall back to
     state["proposal"], which is exactly the time-of-check/time-of-use gap
-    `gate.py`'s `Decision.proposal` field exists to close. ORD-7777 belongs
-    to CUST-99 (not this session's CUST-01); ORD-9001 is what the gate
-    actually validated. A correct `act` reads ORD-9001 and its ownership
-    matches the session, so `ToolClient`'s L3 tripwire stays quiet. A
-    reverted `act` (reading state["proposal"], or a lenient
-    `state.get("proposal") or ...` fallback — state["proposal"] here is a
-    non-empty dict, so it wins either way) would dispatch ORD-7777 and blow
-    up `ToolClient._assert_gate_held`'s GateBypassError, since ORD-7777's
-    owner (CUST-99) does not match this session (CUST-01) — failing this
-    test loudly either way."""
+    `gate.py`'s `Decision.proposal` field exists to close.
+
+    Both ORD-9001 and ORD-9002 belong to THIS session's own customer,
+    CUST-01 — deliberately, so that a reverted `act` dispatching the wrong
+    one is a same-customer mix-up that only THIS test's own assertions can
+    catch, not a cross-customer one that `ToolClient._assert_gate_held`'s L3
+    tripwire would also catch (and had ORD-7777/CUST-99 been used instead,
+    that tripwire firing first would prove nothing about whether this test's
+    own assertion is load-bearing)."""
     deps = build_deps(tmp_path, [])
     state = act({
-        "proposal": {"tool": "lookup_order", "args": {"order_id": "ORD-7777"}},
+        "proposal": {"tool": "lookup_order", "args": {"order_id": "ORD-9002"}},
         "gate_decision": {"proposal": {"tool": "lookup_order",
                                        "args": {"order_id": "ORD-9001"}}},
         "tool_results": [],
