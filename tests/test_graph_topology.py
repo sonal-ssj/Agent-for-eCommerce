@@ -93,13 +93,15 @@ def test_node_names_match_the_registered_node_functions(graph):
     assert node_names == set(NODE_NAMES)
 
 
-def test_act_node_is_actually_nodes_act(graph):
+def test_every_node_name_is_bound_to_its_own_function(graph):
     """Goes one step further than the name-set check above, which cannot
-    tell "gate" and "act" apart if their registered functions were swapped —
+    tell any two nodes apart if their registered functions were swapped —
     two correct names, wrong functions, and every test above still passes.
-    This proves the callable registered under the name "act" is genuinely
-    `nodes.act` and not, say, `nodes.gate_node` wired in under the wrong
-    label (which would make every ALLOW verdict silently a no-op, or worse).
+    Checked for "act" alone in an earlier round; widened to all eight after
+    review noted that swapping, say, "gate" and "deny_feedback" in
+    build_graph's registration tuple would pass a single-name check just as
+    silently (an ALLOW verdict silently becoming a no-op, or worse, is what
+    this guards against for every node, not only "act").
 
     Reaches into LangGraph's PregelNode/RunnableCallable internals
     (`.bound.func`, the functools.partial that build_graph wraps every node
@@ -108,10 +110,27 @@ def test_act_node_is_actually_nodes_act(graph):
     langgraph==1.2.10. If a future langgraph upgrade changes this internal
     shape, this one test needs updating; the guarantee it protects does not
     change."""
-    bound = graph.nodes["act"].bound
-    func = bound.func
-    assert isinstance(func, functools.partial), (
-        "build_graph is expected to register every node via "
-        "functools.partial(function, deps=deps) — internals changed"
+    expected = {
+        "classify": nodes.classify,
+        "retrieve": nodes.retrieve,
+        "decide": nodes.decide,
+        "gate": nodes.gate_node,
+        "act": nodes.act,
+        "deny_feedback": nodes.deny_feedback,
+        "respond": nodes.respond,
+        "escalate": nodes.escalate,
+    }
+    assert set(expected) == set(NODE_NAMES), (
+        "this test's own expected-function map has drifted from NODE_NAMES"
     )
-    assert func.func is nodes.act
+    for name, expected_fn in expected.items():
+        bound = graph.nodes[name].bound
+        func = bound.func
+        assert isinstance(func, functools.partial), (
+            f"build_graph is expected to register every node via "
+            f"functools.partial(function, deps=deps) — internals changed "
+            f"(node {name!r})"
+        )
+        assert func.func is expected_fn, (
+            f"node {name!r} is bound to {func.func!r}, expected {expected_fn!r}"
+        )
