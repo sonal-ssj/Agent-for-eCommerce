@@ -17,9 +17,9 @@ class GateBypassError(RuntimeError):
 
 class ToolClient:
     """Dispatches to the MCP tools, filling harness-owned arguments on the way
-    out. In P1 the tools are called in-process, through the same pydantic
-    validation `@mcp.tool()` builds from each function's type hints; the P2
-    HTTP transport swap changes only this class.
+    out. In P1 the tools are called in-process through `mcp.call_tool`, the
+    same public entry point a real stdio-connected client uses; the P2 HTTP
+    transport swap changes only this class.
     """
 
     def __init__(self, session: SessionContext) -> None:
@@ -44,6 +44,13 @@ class ToolClient:
         if tool not in _TOOL_NAMES:
             raise ValueError(f"no such tool {tool!r}")
         self._assert_gate_held(tool, args)
+        # Copy first, THEN overwrite with harness-owned values — so an
+        # injected field always wins over anything a model happened to put
+        # in `args` (e.g. a stray customer_id). Do not "simplify" this to
+        # `{**injected, **args}` / `injected | args`: that flips the
+        # precedence and lets a model-supplied value survive, which is
+        # exactly the cross-customer leak this layer exists to prevent (see
+        # test_injected_customer_id_overrides_a_model_supplied_one).
         filled = dict(args)
         for name in INJECTED_ARGS.get(tool, ()):
             filled[name] = self._session.customer_id

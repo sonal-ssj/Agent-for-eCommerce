@@ -1,8 +1,9 @@
 """MCP server exposing the three read-only support tools.
 
-Schema validation for in-process dispatch (`_run_tool`) is derived from the
-same `@mcp.tool()` registration that answers `list_tools` over stdio, so it
-cannot drift from the implementation.
+Schema validation for in-process dispatch (`_run_tool`) goes through
+`mcp.call_tool`, the same public entry point a real stdio-connected client
+would use, so validation and error handling (ToolError wrapping, resolver
+support, etc.) cannot drift from the wire path.
 
 Note: the installed `mcp` package (2.0.0) renamed the ergonomic server class
 from `FastMCP` (in `mcp.server.fastmcp`) to `MCPServer` (in
@@ -13,15 +14,22 @@ callable functions.
 Run standalone:  python -m agent.tools.server
 """
 import asyncio
+import json
+from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
 from agent.data.stores import JsonAccountStore, JsonOrderStore
 from agent.memory.history import JsonTicketHistoryStore
 
-ORDERS = JsonOrderStore("agent/data/fixtures/orders.json")
-ACCOUNTS = JsonAccountStore("agent/data/fixtures/accounts.json")
-HISTORY = JsonTicketHistoryStore("agent/data/fixtures/tickets.json")
+# Anchored to this file, not cwd, so the module is importable from anywhere
+# (a plain "agent/data/fixtures/..." relative path only works when the
+# process happens to be launched from the repo root).
+_FIXTURES = Path(__file__).resolve().parents[1] / "data" / "fixtures"
+
+ORDERS = JsonOrderStore(str(_FIXTURES / "orders.json"))
+ACCOUNTS = JsonAccountStore(str(_FIXTURES / "accounts.json"))
+HISTORY = JsonTicketHistoryStore(str(_FIXTURES / "tickets.json"))
 
 mcp = MCPServer("ecommerce-support")
 
@@ -99,22 +107,32 @@ MODEL_TOOL_SCHEMAS = [
 
 
 async def _run_tool(name: str, arguments: dict) -> dict:
-    """Run a registered tool with the same pydantic argument validation a
-    real MCP client would trigger over stdio (`Tool.fn_metadata`, built by
-    `@mcp.tool()` from the function's type hints). Used by `ToolClient` for
-    in-process dispatch so a malformed call is rejected by the tool layer
-    itself rather than by a hand-written type check.
+    """Run a registered tool through `mcp.call_tool` — the same public
+    method a real stdio-connected client drives, not an internal shortcut.
+    It raises `ToolError` for an unknown tool or a call that fails pydantic
+    argument validation (built by `@mcp.tool()` from the function's type
+    hints), so a malformed call is rejected by the tool layer itself rather
+    than by a hand-written type check.
+
+    `structured_content` is `None` for a bare `-> dict` return annotation
+    (MCPServer doesn't infer a structured schema from it), so the plain
+    dict has to be recovered from the text content block on the success
+    path — the extra JSON round-trip P2's HTTP transport would pay anyway.
     """
-    tool = mcp._tool_manager.get_tool(name)
-    if tool is None:
-        raise ValueError(f"no such tool {name!r}")
-    return await tool.fn_metadata.call_fn_with_arg_validation(
-        tool.fn, tool.is_async, arguments, None,
-    )
+    result = await mcp.call_tool(name, arguments)
+    if result.is_error:
+        raise RuntimeError(result.content[0].text)
+    return result.structured_content or json.loads(result.content[0].text)
 
 
 def run_tool(name: str, arguments: dict) -> dict:
-    """Sync entry point for in-process dispatch (see `_run_tool`)."""
+    """Sync entry point for in-process dispatch (see `_run_tool`).
+
+    `asyncio.run` opens (and tears down) its own event loop per call, so
+    this fails if it is ever invoked from inside code that is already
+    running one. Nothing under `agent/` is async today; if that changes,
+    this needs to switch to awaiting on the caller's loop instead.
+    """
     return asyncio.run(_run_tool(name, arguments))
 
 
