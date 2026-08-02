@@ -37,12 +37,11 @@ def test_uncovered_question_scores_below_covered_one(retriever):
 
 
 def test_two_instances_in_same_process_both_work():
-    # Regression test: EphemeralClient() shares backend state across
-    # instances within one process, so a fixed collection name would
-    # collide the moment a second VectorRetriever is constructed (as
-    # HybridRetriever will do in Task 5). Deliberately does NOT use the
-    # module-scoped `retriever` fixture above, since that fixture only ever
-    # builds one instance and would mask the bug.
+    # Two instances must be independent -- each holds its own private
+    # embedding array, so building a second VectorRetriever (as
+    # HybridRetriever does) must not disturb the first. Deliberately does
+    # NOT use the module-scoped `retriever` fixture above, since that
+    # fixture only ever builds one instance and would mask a regression.
     first = VectorRetriever(CORPUS)
     second = VectorRetriever(CORPUS)
 
