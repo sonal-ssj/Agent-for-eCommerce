@@ -118,11 +118,32 @@ async def _run_tool(name: str, arguments: dict) -> dict:
     (MCPServer doesn't infer a structured schema from it), so the plain
     dict has to be recovered from the text content block on the success
     path — the extra JSON round-trip P2's HTTP transport would pay anyway.
+
+    Both the error path and the fallback parse touch `result.content[0]`,
+    which only exists if the server actually populated it. An error result
+    with an empty `content` list, or a success result whose text isn't
+    valid JSON, must not surface as a bare `IndexError`/`JSONDecodeError` —
+    that would be a worse failure than the one this function exists to
+    produce a clean error for.
     """
     result = await mcp.call_tool(name, arguments)
+
     if result.is_error:
+        if not result.content:
+            raise RuntimeError(f"tool {name!r} returned an error with no content")
         raise RuntimeError(result.content[0].text)
-    return result.structured_content or json.loads(result.content[0].text)
+
+    if result.structured_content is not None:
+        return result.structured_content
+
+    if not result.content:
+        raise RuntimeError(f"tool {name!r} succeeded but returned no content")
+
+    text = result.content[0].text
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"tool {name!r} returned non-JSON content: {text!r}") from exc
 
 
 def run_tool(name: str, arguments: dict) -> dict:
