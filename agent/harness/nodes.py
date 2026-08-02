@@ -39,15 +39,22 @@ def retrieve(state: AgentState, deps: Deps) -> AgentState:
     retriever's garbage floor (no grey band — Task 6 removed it, so
     `needs_llm_check` is true for everything that isn't abstained)."""
     question = _last_user_message(state)
+    intents = state.get("intents", [])
 
     # `out_of_scope` is a classification label, not searchable content — it
-    # must never itself become a query term. And if it is the only intent
-    # that cleared the floor (or nothing did), there is no in-scope topic to
-    # retrieve policy text for at all, so abstain without spending a
-    # retriever call or an LLM call on it.
-    live = [label for label, score in state.get("intents", [])
+    # must never itself become a query term.
+    live = [label for label, score in intents
             if score >= TAU_INTENT and label != "out_of_scope"]
-    if not live:
+
+    # Abstain-before-querying only when `out_of_scope` was actually among the
+    # proposed intents AND nothing else cleared the floor — i.e. classify
+    # judged this ticket to have no in-scope topic at all. A ticket with
+    # genuine intents that just don't individually clear TAU_INTENT (e.g. two
+    # intents at 0.3 each, no `out_of_scope` proposed) still has a real
+    # question worth retrieving policy text for; it falls through to the
+    # normal query below instead of losing its grounding silently.
+    out_of_scope_proposed = any(label == "out_of_scope" for label, _ in intents)
+    if not live and out_of_scope_proposed:
         deps.tracer.emit(TraceEvent(deps.session.ticket_id, "retrieve",
                                     retriever=deps.retriever.name,
                                     reason="no_in_scope_intent"))
@@ -113,7 +120,11 @@ def decide(state: AgentState, deps: Deps) -> AgentState:
 
     if response.is_answer:
         deps.tracer.emit(TraceEvent(deps.session.ticket_id, "decide", reason="answer"))
-        return {"proposal": None, "answer": response.text}
+        # Clear any escalation_reason left over from a PRIOR turn that
+        # escalated — route_after_decide checks escalation_reason first, so
+        # a stale non-empty value here would send THIS turn's answer to
+        # escalate regardless of what decide just returned.
+        return {"proposal": None, "answer": response.text, "escalation_reason": ""}
 
     # `response.tool_calls[0]` is an `llm_gateway.ToolCall` — a plain
     # dataclass, not a 2-tuple — so it must be read by attribute, not
@@ -128,7 +139,8 @@ def decide(state: AgentState, deps: Deps) -> AgentState:
         return {"proposal": None, "escalation_reason": f"repeated proposal {tool}{args}"}
 
     deps.tracer.emit(TraceEvent(deps.session.ticket_id, "decide", tool=tool, args=args))
-    return {"proposal": {"tool": tool, "args": args}}
+    # Same stale-escalation_reason concern as the answer path above.
+    return {"proposal": {"tool": tool, "args": args}, "escalation_reason": ""}
 
 
 def gate_node(state: AgentState, deps: Deps) -> AgentState:

@@ -3,6 +3,7 @@ from dataclasses import replace
 
 from agent.data.stores import JsonAccountStore, JsonOrderStore
 from agent.harness.budget import Budget
+from agent.harness.gate import Proposal, evaluate
 from agent.harness.nodes import (act, classify, decide, deny_feedback, escalate,
                                  gate_node, respond, retrieve,
                                  route_after_decide, route_after_gate)
@@ -101,6 +102,24 @@ def test_retrieve_abstains_when_the_relevance_check_rejects_the_chunk(tmp_path):
     assert len(deps.llm.calls) == 1
 
 
+def test_retrieve_still_queries_when_nothing_clears_tau_and_out_of_scope_was_never_proposed(tmp_path):
+    """Two genuine intents that just don't individually clear TAU_INTENT (and
+    no `out_of_scope` at all) is not the same ticket as one classify judged
+    entirely out of scope — the question is still worth retrieving policy
+    text for. Only `out_of_scope` actually being among the proposed intents
+    should trigger the abstain-before-querying shortcut exercised by
+    `test_retrieve_abstains_on_an_uncovered_question` above; this must fall
+    through to a normal query built from the raw question text instead."""
+    deps = build_deps(tmp_path, [])
+    state = retrieve({
+        "messages": [{"role": "user", "content": "how long do I have to get a refund?"}],
+        "intents": [("order_status", 0.3), ("delivery_issue", 0.3)],
+    }, deps)
+    assert not state["abstained"]
+    assert state["chunks"] != []
+    assert len(deps.llm.calls) == 1
+
+
 def test_gate_node_writes_a_decision_into_state(tmp_path):
     """The gate is a node, not an edge function — so the verdict is visible to
     the trace instead of vanishing into a routing string."""
@@ -113,8 +132,63 @@ def test_gate_node_writes_a_decision_into_state(tmp_path):
 def test_gate_node_traces_every_verdict(tmp_path):
     deps = build_deps(tmp_path, [])
     gate_node({"proposal": {"tool": "lookup_order", "args": {"order_id": "ORD-9001"}}}, deps)
-    nodes = [e["node"] for e in deps.tracer.events()]
-    assert "gate" in nodes
+    gate_events = [e for e in deps.tracer.events() if e["node"] == "gate"]
+    assert gate_events
+    # Not just that a "gate" trace event exists — its rule_id and reason must
+    # actually be populated, non-empty strings, since those are the audit
+    # trail an operator relies on to know WHY a verdict was reached, not just
+    # that one was.
+    event = gate_events[0]
+    assert isinstance(event["rule_id"], str) and event["rule_id"]
+    assert isinstance(event["reason"], str) and event["reason"]
+
+
+def test_gate_node_serialises_the_gates_own_decision_proposal(tmp_path):
+    """gate_node must serialise `decision.proposal` — the gate's OWN validated
+    snapshot — into state["gate_decision"]["proposal"], never the caller's
+    input `proposal` object. This is the property `gate.py`'s `Decision`
+    dataclass exists to protect (five review rounds); a `gate_node` mutated
+    to serialise its `proposal` parameter instead of `decision.proposal`
+    would still pass every other test in this file. Calls the REAL
+    `evaluate` directly to get the actual `Decision` for this exact input,
+    then asserts `gate_node`'s output matches its content field-for-field —
+    not merely that the key is present."""
+    deps = build_deps(tmp_path, [])
+    proposal_input = {"tool": "lookup_order", "args": {"order_id": "ORD-9001"}}
+    decision = evaluate(Proposal(proposal_input["tool"], proposal_input["args"]),
+                        deps.session, deps.budget, deps.manifest)
+    assert decision.proposal is not None  # sanity: this must be an ALLOW path
+
+    state = gate_node({"proposal": proposal_input}, deps)
+
+    assert state["gate_decision"]["proposal"] == {
+        "tool": decision.proposal.tool, "args": decision.proposal.args,
+    }
+
+
+def test_act_dispatches_on_the_gates_proposal_not_the_stale_state_proposal(tmp_path):
+    """If state["proposal"] and state["gate_decision"]["proposal"] disagree,
+    `act` must dispatch on the gate's own snapshot only — never fall back to
+    state["proposal"], which is exactly the time-of-check/time-of-use gap
+    `gate.py`'s `Decision.proposal` field exists to close. ORD-7777 belongs
+    to CUST-99 (not this session's CUST-01); ORD-9001 is what the gate
+    actually validated. A correct `act` reads ORD-9001 and its ownership
+    matches the session, so `ToolClient`'s L3 tripwire stays quiet. A
+    reverted `act` (reading state["proposal"], or a lenient
+    `state.get("proposal") or ...` fallback — state["proposal"] here is a
+    non-empty dict, so it wins either way) would dispatch ORD-7777 and blow
+    up `ToolClient._assert_gate_held`'s GateBypassError, since ORD-7777's
+    owner (CUST-99) does not match this session (CUST-01) — failing this
+    test loudly either way."""
+    deps = build_deps(tmp_path, [])
+    state = act({
+        "proposal": {"tool": "lookup_order", "args": {"order_id": "ORD-7777"}},
+        "gate_decision": {"proposal": {"tool": "lookup_order",
+                                       "args": {"order_id": "ORD-9001"}}},
+        "tool_results": [],
+    }, deps)
+    assert state["tool_results"][0]["result"]["order_id"] == "ORD-9001"
+    assert state["tool_results"][0]["result"]["status"] == "delayed"
 
 
 def test_act_runs_the_tool_and_records_the_call(tmp_path):
@@ -142,9 +216,16 @@ def test_route_after_gate_maps_verdict_to_destination():
 
 def test_deny_feedback_adds_the_refusal_to_context(tmp_path):
     deps = build_deps(tmp_path, [])
+    reason = "not accessible to CUST-01"
     state = deny_feedback({"gate_decision": {"verdict": "DENY", "rule_id": "ownership",
-                                             "reason": "not accessible to CUST-01"}}, deps)
+                                             "reason": reason}}, deps)
     assert "refused" in state["messages"][0]["content"]
+    # The gate's ACTUAL reason string must be in the message, not just the
+    # word "refused" — a version that kept "refused" but dropped the
+    # specific reason (e.g. a generic "that call was refused" with no detail)
+    # would pass the line above but must fail this one, since the model
+    # needs the specific reason to correct course rather than blindly retry.
+    assert reason in state["messages"][0]["content"]
     assert state["proposal"] is None
 
 
@@ -195,6 +276,32 @@ def test_decide_escalates_on_a_repeated_proposal(tmp_path):
     second = decide(base_state, deps)
     assert second["proposal"] is None
     assert "repeated proposal" in second["escalation_reason"]
+
+
+def test_decide_clears_a_stale_escalation_reason_when_it_proposes_a_tool_call(tmp_path):
+    """route_after_decide checks escalation_reason first. If a PRIOR turn
+    escalated and left a non-empty escalation_reason in state, and THIS
+    turn's decide call succeeds in proposing a tool call, decide must clear
+    it — otherwise route_after_decide would send this successful proposal
+    straight to escalate because of the old reason, never reaching the
+    gate."""
+    deps = build_deps(tmp_path, [LLMResponse(
+        text="", tool_calls=[ToolCall(name="lookup_order", arguments={"order_id": "ORD-9001"})])])
+    state = decide({"messages": [{"role": "user", "content": "where is my order"}],
+                    "chunks": [], "abstained": False, "history_header": "", "tool_results": [],
+                    "escalation_reason": "loop budget exhausted (a prior turn)"}, deps)
+    assert state["proposal"] == {"tool": "lookup_order", "args": {"order_id": "ORD-9001"}}
+    assert state["escalation_reason"] == ""
+
+
+def test_decide_clears_a_stale_escalation_reason_when_it_answers(tmp_path):
+    """Same concern as above, on the answer path."""
+    deps = build_deps(tmp_path, [LLMResponse(text="Refunds take 30 days.", tool_calls=[])])
+    state = decide({"messages": [{"role": "user", "content": "how long for a refund?"}],
+                    "chunks": [], "abstained": False, "history_header": "", "tool_results": [],
+                    "escalation_reason": "repeated proposal (a prior turn)"}, deps)
+    assert state["answer"] == "Refunds take 30 days."
+    assert state["escalation_reason"] == ""
 
 
 def test_decide_escalates_a_high_risk_intent_on_an_elevated_session(tmp_path):
