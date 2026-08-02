@@ -115,6 +115,76 @@ def test_runaway_model_terminates(tmp_path):
     assert "repeated proposal" in state["answer"]
 
 
+def test_grounded_answer_records_its_source(tmp_path):
+    """A normal, single-lookup-free answer: decide answers straight from the
+    retrieved policy text, and respond's trace event must record which
+    document it was grounded in — the audit trail an operator relies on to
+    tell "the model actually read refund-eligibility.md" apart from "the
+    model happened to say something plausible about refunds"."""
+    deps = build_deps(tmp_path, [
+        _intents(refund_request=0.9),
+        RELEVANT,
+        _answer("You have 30 days from delivery."),
+    ])
+    state = run(deps, "how long do I have to get a refund?")
+
+    respond_events = [e for e in deps.tracer.events() if e["node"] == "respond"]
+    assert len(respond_events) == 1
+    assert "refund-eligibility" in respond_events[0]["doc_id"]
+    assert "30 days" in state["answer"]
+
+
+def test_runaway_model_with_varying_proposals_terminates_via_the_loop_budget(tmp_path):
+    """The companion to test_runaway_model_terminates above, which only
+    exercises Budget.record_proposal's per-turn DEDUP (the model proposing
+    the exact same call twice). Here the model proposes a DIFFERENT call
+    every single time — search_ticket_history with a varying free-text
+    query, which is never denied on ownership (search_ticket_history's
+    customer_id is Injected, not model-supplied) and is never deduped
+    either, since no two proposals are ever identical — so the only thing
+    that can stop this loop is the harness's own MAX_LOOP_PER_TURN /
+    MAX_TOOL_CALLS budget (5, see agent/harness/budget.py) actually binding
+    all the way through graph.invoke.
+
+    This also pins down a real, previously-unverified fact about the graph:
+    LangGraph's own default `recursion_limit` (25 super-steps) is high enough
+    that a 5-iteration harness budget resolves via a graceful ESCALATE
+    verdict from the gate, never via an uncaught GraphRecursionError. That
+    was confirmed by hand before this test existed (see task-13-report.md) —
+    if MAX_LOOP_PER_TURN or MAX_TOOL_CALLS is ever raised enough to cross
+    LangGraph's recursion ceiling, this test starts raising
+    GraphRecursionError instead of reaching the assertions below, which is
+    exactly the regression it exists to catch.
+
+    12 distinct proposals are queued — comfortably more than the budget of
+    5 — so if the budget were ever silently removed, this test would either
+    hang against the queue (consuming all 12) or terminate via LangGraph's
+    recursion limit instead of an ESCALATE, not via the exact counts pinned
+    below.
+    """
+    deps = build_deps(tmp_path, [
+        _intents(order_status=0.9),
+        RELEVANT,
+        *[_tool_call("search_ticket_history", query=f"prior issue {i}") for i in range(12)],
+    ])
+    state = run(deps, "where is my order?")
+
+    tool_events = [e for e in deps.tracer.events() if e["node"] == "act"]
+    gate_events = [e for e in deps.tracer.events() if e["node"] == "gate"]
+    # 4 loops ALLOW and run the tool; the 5th proposal reaches the gate only
+    # after decide's own record_loop() has already pushed the loop count to
+    # 5, so the gate itself sees loop_exhausted and ESCALATEs instead of the
+    # 5th tool call ever running.
+    assert len(tool_events) == 4
+    assert [e["verdict"] for e in gate_events] == ["ALLOW", "ALLOW", "ALLOW", "ALLOW", "ESCALATE"]
+    assert gate_events[-1]["rule_id"] == "budget"
+    assert "budget exhausted" in state["answer"]
+    # Only 7 of the 12 queued tool-call responses were ever consumed
+    # (classify + relevance + 5 decide calls) — proof this terminated on
+    # the harness's own budget, not by exhausting the fake queue.
+    assert len(deps.llm.calls) == 7
+
+
 def test_conversation_remembers_the_earlier_turn(tmp_path):
     """Turn two's question ("can I return it?") only makes sense answered in
     the context of turn one's order lookup. This proves `messages` genuinely

@@ -6,10 +6,19 @@ that structure genuinely cannot express) and fails the build if such a path
 ever appears — so the guarantee survives a future refactor by someone who
 never reads the design doc.
 """
+import functools
+import pathlib
+
 import pytest
 
-from agent.harness.graph import build_graph
+from agent.harness import nodes
+from agent.harness.graph import NODE_NAMES, build_graph
 from tests.test_nodes import build_deps
+
+# Anchored to this test file's own location, not cwd — a source-text scan
+# built on a cwd-relative path only works when pytest happens to be launched
+# from the repo root.
+HARNESS_DIR = pathlib.Path(__file__).resolve().parent.parent / "agent" / "harness"
 
 
 @pytest.fixture
@@ -61,7 +70,48 @@ def test_no_prebuilt_tool_node_is_used():
     you, which removes the boundary this design exists to enforce. This is a
     source-text check deliberately: the topology API above proves what EDGES
     exist, not what a node's own implementation does, so it cannot by itself
-    rule out someone building `act` on top of one of these."""
-    source = open("agent/harness/graph.py").read()
-    assert "create_react_agent" not in source
-    assert "ToolNode" not in source
+    rule out someone building `act` on top of one of these.
+
+    Scans every module under agent/harness/, not just graph.py: `act` is
+    DEFINED in nodes.py, not graph.py, so a `ToolNode`-based rewrite of
+    `nodes.act` would leave graph.py untouched and pass a graph.py-only scan
+    while completely removing the boundary this test exists to guard."""
+    for path in sorted(HARNESS_DIR.glob("*.py")):
+        source = path.read_text()
+        assert "create_react_agent" not in source, f"found in {path}"
+        assert "ToolNode" not in source, f"found in {path}"
+
+
+def test_node_names_match_the_registered_node_functions(graph):
+    """NODE_NAMES must be a live inventory of the graph, not a list declared
+    next to it and never checked. Without this, nothing would fail if a
+    typo'd or copy-pasted `add_node` call registered a plausible-looking
+    name for the wrong node (or dropped one, or added an extra one) — the
+    edge-shape tests above only see names that exist, never whether the set
+    of names matches what graph.py claims to have built."""
+    node_names = set(graph.get_graph().nodes) - {"__start__", "__end__"}
+    assert node_names == set(NODE_NAMES)
+
+
+def test_act_node_is_actually_nodes_act(graph):
+    """Goes one step further than the name-set check above, which cannot
+    tell "gate" and "act" apart if their registered functions were swapped —
+    two correct names, wrong functions, and every test above still passes.
+    This proves the callable registered under the name "act" is genuinely
+    `nodes.act` and not, say, `nodes.gate_node` wired in under the wrong
+    label (which would make every ALLOW verdict silently a no-op, or worse).
+
+    Reaches into LangGraph's PregelNode/RunnableCallable internals
+    (`.bound.func`, the functools.partial that build_graph wraps every node
+    function in) because there is no public API for "what function does
+    this node name actually run" — confirmed by hand against the installed
+    langgraph==1.2.10. If a future langgraph upgrade changes this internal
+    shape, this one test needs updating; the guarantee it protects does not
+    change."""
+    bound = graph.nodes["act"].bound
+    func = bound.func
+    assert isinstance(func, functools.partial), (
+        "build_graph is expected to register every node via "
+        "functools.partial(function, deps=deps) — internals changed"
+    )
+    assert func.func is nodes.act
