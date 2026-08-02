@@ -27,12 +27,22 @@ OLLAMA_BASE = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
 
 class ToolCallingUnsupported(RuntimeError):
-    """The model returned prose when a tool call was required.
+    """The caller required a tool call and the model did not return one.
 
-    Raised rather than returned because the two cases are genuinely different:
-    a model that CHOSE to answer is working correctly; a model that CANNOT
-    emit tool calls is misconfigured. Conflating them makes an unsupported
-    model look like an unhelpful one.
+    Raised rather than returned so this is distinguishable from a normal text
+    answer: it reports only that a tool call was demanded and not produced —
+    the model may have chosen to answer, or it may be unable to emit tool
+    calls at all. Either way, silently downgrading this to a plain answer
+    would hide the mismatch from the caller.
+    """
+
+
+class MalformedProviderResponse(RuntimeError):
+    """The provider returned a payload this gateway could not parse.
+
+    Raised with the model name and the offending shape so the caller can tell
+    which provider misbehaved, instead of a bare KeyError/IndexError bubbling
+    up from deep inside the parsing logic.
     """
 
 
@@ -57,8 +67,9 @@ class LLMResponse:
 def _openai_tools(tools: list[dict] | None) -> list[dict] | None:
     """Accept Anthropic-style tool dicts and emit OpenAI-style ones.
 
-    The harness declares tools once, in Anthropic's shape. LiteLLM speaks
-    OpenAI's. Converting here keeps that detail out of every caller.
+    Tools are declared once, in Anthropic's shape (`input_schema`). LiteLLM
+    speaks OpenAI's shape (`function.parameters`). Converting here keeps that
+    detail out of every caller.
     """
     if not tools:
         return None
@@ -67,12 +78,20 @@ def _openai_tools(tools: list[dict] | None) -> list[dict] | None:
         if "function" in tool:
             converted.append(tool)
             continue
+        if "input_schema" in tool:
+            schema = tool["input_schema"]
+        elif "parameters" in tool:
+            schema = tool["parameters"]
+        else:
+            # OpenAI-compatible endpoints expect an object schema, not a bare
+            # {} — some reject the latter outright.
+            schema = {"type": "object", "properties": {}}
         converted.append({
             "type": "function",
             "function": {
                 "name": tool["name"],
                 "description": tool.get("description", ""),
-                "parameters": tool.get("input_schema", tool.get("parameters", {})),
+                "parameters": schema,
             },
         })
     return converted
@@ -85,18 +104,44 @@ def _to_response(raw: Any, tools: list[dict] | None,
     Split out from call_llm so the parsing is testable without a network call.
     """
     payload = raw if isinstance(raw, dict) else raw.model_dump()
-    message = payload["choices"][0]["message"]
+    try:
+        message = payload["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise MalformedProviderResponse(
+            f"model {payload.get('model', '<unknown>')!r} returned a payload "
+            f"without the expected choices[0].message shape: {payload!r}"
+        ) from exc
 
     calls = []
     for call in message.get("tool_calls") or []:
-        function = call.get("function", call)
-        try:
-            arguments = json.loads(function.get("arguments") or "{}")
-        except (json.JSONDecodeError, TypeError):
-            # A model emitting broken JSON must not take the agent down.
-            # The gate will reject the empty args; that is the right layer.
-            arguments = {}
-        calls.append(ToolCall(name=function.get("name", ""), arguments=arguments))
+        function = call.get("function")
+        if function is None:
+            raise MalformedProviderResponse(
+                f"model {payload.get('model', '<unknown>')!r} returned a tool "
+                f"call with no 'function' field: {call!r}"
+            )
+        name = function.get("name")
+        if not name:
+            raise MalformedProviderResponse(
+                f"model {payload.get('model', '<unknown>')!r} returned a tool "
+                f"call with no function name: {function!r}"
+            )
+        raw_arguments = function.get("arguments")
+        if isinstance(raw_arguments, dict):
+            # Some providers (Ollama, some Gemini paths via LiteLLM) return
+            # arguments already decoded — that is a normal response shape,
+            # not a malformed one, and must not be discarded.
+            arguments = raw_arguments
+        else:
+            try:
+                arguments = json.loads(raw_arguments or "{}")
+            except (json.JSONDecodeError, TypeError):
+                # A model emitting broken JSON must not take the agent down.
+                # Downgrading to {} is a deliberate choice for THIS case only
+                # (invalid JSON) — a caller further downstream can then reject
+                # the call for missing required arguments.
+                arguments = {}
+        calls.append(ToolCall(name=name, arguments=arguments))
 
     if require_tool_call and tools and not calls:
         raise ToolCallingUnsupported(
@@ -140,6 +185,6 @@ async def call_llm(messages: list[dict], model: str, tools: list[dict] | None = 
 def call_llm_sync(messages: list[dict], model: str, tools: list[dict] | None = None,
                   temperature: float = 0.0, max_tokens: int = 1024,
                   require_tool_call: bool = False) -> LLMResponse:
-    """Blocking wrapper. The graph nodes are synchronous."""
+    """Blocking wrapper around call_llm, for synchronous callers."""
     return asyncio.run(call_llm(messages, model, tools, temperature,
                                 max_tokens, require_tool_call))

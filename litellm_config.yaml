@@ -1,4 +1,37 @@
+# Proxy config only — the in-process call path (llm_gateway.py's default)
+# never reads this file.
+#
+# `model_name` here MUST be the exact provider-prefixed string callers pass
+# to `call_llm(model=...)` (e.g. "groq/llama-3.3-70b-versatile"), not a short
+# alias. A proxy only serves names present in its model_list, so a mismatch
+# means the identical call works in-process but 400s through the proxy —
+# defeating the "caller can't tell the difference" guarantee. Short aliases
+# are kept below as additional, separate entries for convenience.
 model_list:
+  - model_name: groq/llama-3.3-70b-versatile
+    litellm_params:
+      model: groq/llama-3.3-70b-versatile
+      api_key: os.environ/GROQ_API_KEY
+  - model_name: groq/llama-3.1-8b-instant
+    litellm_params:
+      model: groq/llama-3.1-8b-instant
+      api_key: os.environ/GROQ_API_KEY
+  - model_name: openrouter/anthropic/claude-sonnet-4
+    litellm_params:
+      model: openrouter/anthropic/claude-sonnet-4
+      api_key: os.environ/OPENROUTER_API_KEY
+  - model_name: ollama/llama3.1
+    litellm_params:
+      model: ollama/llama3.1
+      api_base: http://localhost:11434
+  - model_name: anthropic/claude-sonnet-5
+    litellm_params:
+      model: anthropic/claude-sonnet-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  # Short aliases — convenient for humans hitting the proxy directly, but not
+  # what the in-process path passes, so they exist in addition to the
+  # prefixed names above, never instead of them.
   - model_name: groq-llama-70b
     litellm_params:
       model: groq/llama-3.3-70b-versatile
