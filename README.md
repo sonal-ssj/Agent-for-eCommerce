@@ -20,9 +20,11 @@ knowledge.
 Nothing else. No Docker, no database, no vector-DB server. The `vector` and
 `hybrid` retrievers embed the policy corpus in-process with
 `sentence-transformers` and rank matches by cosine similarity in plain numpy
-— there is no Chroma or other vector-DB service anywhere in this project (it
-was removed; see `docs/design-decisions.md` and the git history around the
-Task 11 security remediation for why).
+— there is no Chroma or other vector-DB service anywhere in this project. It
+was removed during development after a dependency scan found an unpatched
+pre-auth RCE in `chromadb` with no fixed version available; since the corpus
+is only 8 in-memory documents, a plain cosine similarity does the same job
+without the exposure.
 
 ## Setup
 
@@ -105,9 +107,7 @@ Tests (no API key needed — the suite uses a fake provider, `tests/fake_llm.py`
 
 ## Why I built the harness this way
 
-See [docs/design-decisions.md](docs/design-decisions.md) for the full record
-of every decision made across this build, if your checkout includes it. The
-two decisions the assignment specifically asks about:
+The two decisions the assignment specifically asks about:
 
 **Ticket scoping.** Five labels — `order_status`, `delivery_issue`,
 `refund_request`, `subscription_account`, `out_of_scope` — assigned as
