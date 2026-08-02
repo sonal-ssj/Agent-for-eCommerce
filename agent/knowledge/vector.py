@@ -1,7 +1,5 @@
-import uuid
-
-import chromadb
-from chromadb.utils import embedding_functions
+import numpy as np
+from sentence_transformers import SentenceTransformer
 
 from agent.knowledge.bm25 import load_corpus
 from agent.knowledge.models import Chunk, RetrievalResult
@@ -33,33 +31,28 @@ class VectorRetriever:
 
     def __init__(self, corpus_dir: str) -> None:
         docs = load_corpus(corpus_dir)
-        client = chromadb.EphemeralClient()
-        # EphemeralClient() shares backend state across instances within a
-        # process, so a fixed collection name collides the moment a second
-        # VectorRetriever is constructed (e.g. HybridRetriever in Task 5).
-        # A unique name per instance keeps each retriever's embeddings
-        # isolated without risking a get_or_create_collection silently
-        # reusing another instance's (possibly different) corpus.
-        self._collection = client.create_collection(
-            name=f"policy-{uuid.uuid4().hex}",
-            metadata={"hnsw:space": "cosine"},
-            embedding_function=embedding_functions.SentenceTransformerEmbeddingFunction(
-                model_name=MODEL
-            ),
-        )
-        self._collection.add(
-            ids=[doc_id for doc_id, _ in docs],
-            documents=[body for _, body in docs],
+        self._doc_ids = [doc_id for doc_id, _ in docs]
+        self._texts = [body for _, body in docs]
+        self._model = SentenceTransformer(MODEL)
+        # normalize_embeddings=True makes a plain dot product equal cosine
+        # similarity, so scoring below needs nothing fancier than a
+        # matrix-vector multiply -- no HNSW index, no external service, no
+        # per-instance collection to keep isolated (each VectorRetriever just
+        # holds its own numpy array).
+        self._embeddings = self._model.encode(
+            self._texts, normalize_embeddings=True, convert_to_numpy=True
         )
 
     def retrieve(self, query: str, k: int = 3) -> RetrievalResult:
-        raw = self._collection.query(query_texts=[query], n_results=k)
+        query_embedding = self._model.encode(
+            query, normalize_embeddings=True, convert_to_numpy=True
+        )
+        scores = self._embeddings @ query_embedding
+        order = np.argsort(scores)[::-1][:k]
         chunks = [
-            # Chroma returns cosine distance; similarity is 1 - distance.
-            Chunk(doc_id=doc_id, text=text, score=1.0 - distance, retriever=self.name)
-            for doc_id, text, distance in zip(
-                raw["ids"][0], raw["documents"][0], raw["distances"][0]
-            )
+            Chunk(doc_id=self._doc_ids[i], text=self._texts[i],
+                  score=float(scores[i]), retriever=self.name)
+            for i in order
         ]
         top = chunks[0].score if chunks else 0.0
         abstained = top < TAU_FLOOR
