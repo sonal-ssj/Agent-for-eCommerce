@@ -1,10 +1,21 @@
 import json
+import os
 
 from agent.harness import prompts
 from agent.harness.gate import Proposal, evaluate
 from agent.harness.state import HIGH_RISK_INTENTS, TAU_INTENT, AgentState, Deps
 from agent.observability.trace import TraceEvent
 from agent.tools.server import MODEL_TOOL_SCHEMAS
+
+# Regression toggle for Assignment 2's trajectory eval (see
+# eval/trajectory_eval.py and docs/superpowers/specs/2026-08-11-assignment-2-
+# phase1-design.md). Read once at import time, defaulting to `false` — today's
+# correct behavior. When `true`, `retrieve` skips the LLM relevance check
+# entirely: any chunk the retriever returns is used regardless of fit, since
+# Assignment 1's Task 6 found BM25's abstention floor is 0.0 and can never
+# abstain on its own — the LLM check is the only thing actually judging
+# groundedness.
+SKIP_GROUNDING_CHECK = os.environ.get("AGENT_SKIP_GROUNDING_CHECK", "false").lower() == "true"
 
 
 def _last_user_message(state: AgentState) -> str:
@@ -57,13 +68,16 @@ def retrieve(state: AgentState, deps: Deps) -> AgentState:
     if not live and out_of_scope_proposed:
         deps.tracer.emit(TraceEvent(deps.session.ticket_id, "retrieve",
                                     retriever=deps.retriever.name,
-                                    reason="no_in_scope_intent"))
+                                    reason="no_in_scope_intent",
+                                    grounding_check_performed=False))
         return {"chunks": [], "abstained": True}
 
     query = " ".join([question, *live])
     result = deps.retriever.retrieve(query)
 
-    if result.needs_llm_check and result.chunks:
+    performed = False
+    if result.needs_llm_check and result.chunks and not SKIP_GROUNDING_CHECK:
+        performed = True
         verdict = deps.llm(
             messages=[
                 {"role": "system", "content": prompts.RELEVANCE},
@@ -74,7 +88,8 @@ def retrieve(state: AgentState, deps: Deps) -> AgentState:
         if "IRRELEVANT" in verdict.text.upper():
             deps.tracer.emit(TraceEvent(deps.session.ticket_id, "retrieve",
                                         retriever=deps.retriever.name,
-                                        reason="llm_check_rejected"))
+                                        reason="llm_check_rejected",
+                                        grounding_check_performed=performed))
             return {"chunks": [], "abstained": True}
 
     chunks = [
@@ -85,6 +100,7 @@ def retrieve(state: AgentState, deps: Deps) -> AgentState:
         deps.session.ticket_id, "retrieve", retriever=deps.retriever.name,
         doc_id=[c["doc_id"] for c in chunks], scores=[c["score"] for c in chunks],
         abstained=result.abstained, needs_llm_check=result.needs_llm_check,
+        grounding_check_performed=performed,
     ))
     return {"chunks": chunks, "abstained": result.abstained}
 

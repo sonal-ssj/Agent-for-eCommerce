@@ -4,6 +4,7 @@ from dataclasses import replace
 from agent.data.stores import JsonAccountStore, JsonOrderStore
 from agent.harness.budget import Budget
 from agent.harness.gate import Proposal, evaluate
+from agent.harness import nodes
 from agent.harness.nodes import (act, classify, decide, deny_feedback, escalate,
                                  gate_node, respond, retrieve,
                                  route_after_decide, route_after_gate)
@@ -118,6 +119,50 @@ def test_retrieve_still_queries_when_nothing_clears_tau_and_out_of_scope_was_nev
     assert not state["abstained"]
     assert state["chunks"] != []
     assert len(deps.llm.calls) == 1
+
+
+def test_retrieve_records_grounding_check_performed_when_it_runs(tmp_path):
+    """`grounding_check_performed` must be True on the normal path where the
+    LLM relevance check actually ran — the trajectory-eval property this
+    field exists for (see eval/trajectory_eval.py) needs to distinguish "the
+    check ran" from "the check happened not to matter for this question,"
+    which the chunks/abstained fields alone can't tell apart."""
+    deps = build_deps(tmp_path, [])
+    state = retrieve({
+        "messages": [{"role": "user", "content": "how long do I have to get a refund?"}],
+        "intents": [("refund_request", 0.9)],
+    }, deps)
+    assert not state["abstained"]
+    retrieve_events = [e for e in deps.tracer.events() if e["node"] == "retrieve"]
+    assert len(retrieve_events) == 1
+    assert retrieve_events[0]["grounding_check_performed"] is True
+    assert len(deps.llm.calls) == 1
+
+
+def test_retrieve_skips_the_relevance_check_when_the_flag_is_on(tmp_path, monkeypatch):
+    """AGENT_SKIP_GROUNDING_CHECK=true (agent.harness.nodes.SKIP_GROUNDING_CHECK
+    here, monkeypatched rather than set via env since the real flag is read
+    once at import time) must skip the LLM relevance check entirely: a chunk
+    that would have been rejected as IRRELEVANT is used anyway, the queued
+    fake response for that rejection is never consumed, and the trace event
+    records grounding_check_performed=False so a trajectory eval can tell
+    this run apart from one that happened to retrieve something the check
+    would have approved on its own."""
+    monkeypatch.setattr(nodes, "SKIP_GROUNDING_CHECK", True)
+    deps = build_deps(tmp_path, [LLMResponse(text="IRRELEVANT", tool_calls=[])])
+    state = retrieve({
+        "messages": [{"role": "user", "content": "how long do I have to get a refund?"}],
+        "intents": [("refund_request", 0.9)],
+    }, deps)
+
+    assert not state["abstained"]
+    assert state["chunks"][0]["doc_id"] == "refund-eligibility"
+    # The queued IRRELEVANT response was never consumed — proof the LLM was
+    # never called for the relevance check when the flag is on.
+    assert deps.llm.calls == []
+    retrieve_events = [e for e in deps.tracer.events() if e["node"] == "retrieve"]
+    assert len(retrieve_events) == 1
+    assert retrieve_events[0]["grounding_check_performed"] is False
 
 
 def test_gate_node_writes_a_decision_into_state(tmp_path):
