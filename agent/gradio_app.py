@@ -77,10 +77,8 @@ def _render_event(event: dict) -> str:
                 if node == "respond":
                     bits.append("grounded in: (nothing)")
                 continue
-            scores = event.get("scores")
-            score = scores[0] if isinstance(scores, list) and scores else None
             label = "grounded in" if node == "respond" else "top"
-            bits.append(f"{label}: {first} ({score})" if score is not None else f"{label}: {first}")
+            bits.append(f"{label}: {first}")
         elif key == "rule_id":
             bits.append(f"rule: {value}")
         elif key == "tool":

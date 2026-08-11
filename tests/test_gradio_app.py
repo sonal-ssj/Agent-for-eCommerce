@@ -128,7 +128,19 @@ def test_run_turn_multi_turn_conversation_uses_earlier_turns_tool_result(tmp_pat
     """Mirrors test_graph_flow.py::test_conversation_remembers_the_earlier_turn:
     turn two's answer only makes sense if turn one's lookup_order result is
     still in context. Two separate run_turn calls on the same graph/config/
-    deps, exactly as the UI would drive it turn by turn."""
+    deps, exactly as the UI would drive it turn by turn.
+
+    The canned "30 days" answer string proves nothing on its own -- FakeLLM
+    is a blind FIFO pop, so it would return that same string on turn 2 even
+    with zero cross-turn memory. The load-bearing assertion is on
+    deps.llm.calls, and it must be scoped to turn 2's own calls specifically
+    -- checking the whole accumulated call history is not enough, since
+    turn 1's own classify/decide calls already contain turn 1's question
+    regardless of whether the graph carried anything across turns at all.
+    Slicing from `calls_before_second` isolates the calls made *during*
+    turn 2, so finding turn 1's content there can only mean the graph's
+    checkpointed state (same thread_id) actually fed it back in -- exactly
+    the property being named."""
     deps = build_deps(tmp_path, [
         _intents(order_status=0.9),
         RELEVANT,
@@ -141,10 +153,16 @@ def test_run_turn_multi_turn_conversation_uses_earlier_turns_tool_result(tmp_pat
     graph = build_graph(deps)
 
     first_answer, _ = run_turn(graph, CONFIG, deps, "where is my order?")
+    calls_before_second = len(deps.llm.calls)
     second_answer, _ = run_turn(graph, CONFIG, deps, "can I return it?")
 
     assert "delayed" in first_answer
     assert "30 days" in second_answer
+    second_turn_calls = deps.llm.calls[calls_before_second:]
+    contents = [m["content"] for call in second_turn_calls for m in call["messages"]
+                if m["role"] == "user"]
+    assert any("where is my order" in c for c in contents), "turn 1's question was lost"
+    assert any("can I return it" in c for c in contents)
 
 
 def test_render_trace_on_empty_events_says_so():
