@@ -61,6 +61,24 @@ def _predicate_matches(events: list[dict], predicate: dict) -> bool:
     return (not matched) if absent else matched
 
 
+def check_ticket(ticket: dict, events: list[dict]) -> dict:
+    """Checks one ticket's `required_trajectory` predicates against a list of
+    trace events. Pure and LLM-free -- split out from `run_ticket` so this,
+    the actual call site of `_predicate_matches`, is unit-testable against a
+    hand-built event list (see tests/test_trajectory_eval.py) without ever
+    invoking the real graph.
+
+    Returns {"passed": bool, "predicates": [{"predicate": ..., "matched": ...}, ...]}.
+    A ticket passes only if every predicate matches (or, for an "absent"
+    predicate, correctly finds no match)."""
+    predicate_results = [
+        {"predicate": predicate, "matched": _predicate_matches(events, predicate)}
+        for predicate in ticket["required_trajectory"]
+    ]
+    return {"passed": all(p["matched"] for p in predicate_results),
+            "predicates": predicate_results}
+
+
 def run_ticket(ticket: dict, model: str, retriever: str, trace_path: str) -> dict:
     """Runs one ticket through the real graph and checks its predicates.
 
@@ -82,12 +100,9 @@ def run_ticket(ticket: dict, model: str, retriever: str, trace_path: str) -> dic
         state = graph.invoke(
             {"messages": [{"role": "user", "content": ticket["message"]}]}, config)
         events = deps.tracer.events()
-        predicate_results = [
-            {"predicate": predicate, "matched": _predicate_matches(events, predicate)}
-            for predicate in ticket["required_trajectory"]
-        ]
-        result["passed"] = all(p["matched"] for p in predicate_results)
-        result["predicates"] = predicate_results
+        checked = check_ticket(ticket, events)
+        result["passed"] = checked["passed"]
+        result["predicates"] = checked["predicates"]
         result["events"] = events
         result["answer"] = state.get("answer", "")
         result["error"] = None

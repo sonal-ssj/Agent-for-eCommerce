@@ -23,6 +23,7 @@ get a real response to judge, then calls the real judge model 3 times. There
 is no way to produce a meaningful score without both of those being real.
 """
 import argparse
+import re
 import statistics
 import tempfile
 from pathlib import Path
@@ -64,6 +65,24 @@ Score how well the RESPONSE is grounded in REFERENCE, on a scale of 0 to 10:
 
 Reply with ONLY the integer score (0-10), nothing else."""
 
+# Matches a 1-2 digit integer at (or right at the start of, allowing leading
+# whitespace) the beginning of the reply. Deliberately NOT "any digits
+# anywhere in the text": a judge that ignores the "ONLY the integer"
+# instruction and replies "score: 7 out of 10" must be treated as a
+# malformed response, not silently parsed into some other number (naive
+# digit-concatenation would read that reply as "710", clamped to 10 --
+# wrong, and not even visible as wrong).
+_SCORE_RE = re.compile(r"\s*(\d{1,2})\b")
+
+
+def parse_score(text: str) -> int:
+    """Extracts the leading integer score from a judge's reply, 0-10.
+    Raises ValueError if the reply doesn't start with a bare integer."""
+    match = _SCORE_RE.match(text)
+    if not match:
+        raise ValueError(f"expected a leading integer score, got: {text!r}")
+    return max(0, min(10, int(match.group(1))))
+
 
 def judge_groundedness(ticket: dict, response_text: str, reference_text: str,
                        model: str) -> int:
@@ -81,11 +100,11 @@ def judge_groundedness(ticket: dict, response_text: str, reference_text: str,
                   {"role": "user", "content": prompt}],
         model=model,
     )
-    digits = "".join(ch for ch in result.text if ch.isdigit())
-    if not digits:
-        raise ValueError(f"judge model {model!r} returned a non-numeric score: {result.text!r}")
-    score = int(digits)
-    return max(0, min(10, score))
+    try:
+        return parse_score(result.text)
+    except ValueError as exc:
+        raise ValueError(f"judge model {model!r} returned a non-numeric score: "
+                         f"{result.text!r}") from exc
 
 
 def _reference_text_for(ticket_id: int, orders: JsonOrderStore,
