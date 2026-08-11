@@ -1,0 +1,25 @@
+name: eval-gate
+
+# Phase 1 of Assignment 2 (see docs/superpowers/specs/2026-08-11-assignment-2-
+# phase1-design.md): just the regression gate, no build/deploy jobs -- those
+# are Phase 2, gated on a real AWS account. Mirrors the shape of the
+# reference repo's docs/agent-cicd-regression-demo/.github/workflows/ci-cd.yml
+# eval-gate job, minus everything downstream of it.
+on:
+  push:
+    branches: ["main", "assignment-2-regression-demo"]
+  workflow_dispatch: {}
+
+jobs:
+  eval-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Run trajectory eval regression gate
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python -m eval.trajectory_eval
