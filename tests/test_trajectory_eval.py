@@ -97,3 +97,27 @@ def test_check_ticket_fails_when_one_predicate_has_no_matching_event():
                     for p in result["predicates"]}
     assert matched_flags[(("node", "act"), ("tool", "lookup_order"))] is False
     assert matched_flags[(("node", "gate"), ("verdict", "ALLOW"))] is False
+
+
+def test_check_ticket_fails_on_a_mixed_result_not_just_uniform_ones():
+    """The two tests above use all-True or all-False predicate results, so
+    neither would catch `any(...)` swapped in for `all(...)` in check_ticket
+    -- both aggregations agree on uniform input. This ticket has one matching
+    predicate and one that doesn't, which only `all(...)` fails correctly."""
+    ticket = {
+        "id": 99,
+        "required_trajectory": [
+            {"node": "act", "tool": "lookup_order"},
+            {"node": "gate", "verdict": "DENY"},
+        ],
+    }
+    events = [
+        {"node": "act", "tool": "lookup_order", "result": {"status": "delayed"}},
+        {"node": "gate", "verdict": "ALLOW", "rule_id": "allow", "tool": "lookup_order"},
+    ]
+    result = check_ticket(ticket, events)
+    assert result["passed"] is False
+    matched_flags = {tuple(sorted(p["predicate"].items())): p["matched"]
+                    for p in result["predicates"]}
+    assert matched_flags[(("node", "act"), ("tool", "lookup_order"))] is True
+    assert matched_flags[(("node", "gate"), ("verdict", "DENY"))] is False
